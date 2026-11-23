@@ -694,12 +694,13 @@ fn download_many(batch: &[Entry], cfg: &Cfg, ctl: &Control, out: &Chan) -> Vec<(
             } else {
                 // Started but never finished: a partial stream, not a success.
                 let why = short_err(&err.last);
-                match (touched.contains(&e.idx), why.is_empty()) {
-                    (true, false) => Status::Failed(why),
-                    (true, true) => Status::Failed("Stopped before the file was finished.".into()),
-                    (false, false) => Status::Failed(why),
-                    (false, true) => Status::Failed("yt-dlp did not report on this video.".into()),
-                }
+                let msg = match (touched.contains(&e.idx), why.is_empty()) {
+                    (true, false) => why,
+                    (true, true) => "Stopped before the file was finished.".to_string(),
+                    (false, false) => why,
+                    (false, true) => "yt-dlp did not report on this video.".to_string(),
+                };
+                Status::Failed(with_hint(&msg))
             };
             (e.idx, st)
         })
@@ -732,6 +733,18 @@ fn download_args(entry: &Entry, cfg: &Cfg, template: &std::path::Path) -> Vec<St
     cmd.get_args()
         .map(|a| a.to_string_lossy().into_owned())
         .collect()
+}
+
+/// YouTube answers 403 when it does not trust the client — too many ranges at once, or a
+/// request it reads as a bot. Both are worth a second try, and cookies usually settle it, so
+/// say so instead of leaving a bare "HTTP Error 403: Forbidden" in the row.
+fn with_hint(msg: &str) -> String {
+    let refused = msg.contains("403") || msg.contains("Forbidden");
+    if refused && !msg.contains("cookies") {
+        format!("{msg} — YouTube refused this one; retrying helps, and More options › cookies helps more.")
+    } else {
+        msg.to_string()
+    }
 }
 
 fn download_one(entry: &Entry, cfg: &Cfg, ctl: &Control, out: &Chan) -> Result<Outcome, String> {
@@ -822,7 +835,11 @@ fn download_one(entry: &Entry, cfg: &Cfg, ctl: &Control, out: &Chan) -> Result<O
 
     let outcome = match status {
         Ok(s) if s.success() => Ok(if skipped { Outcome::Skipped } else { Outcome::Done }),
-        Ok(s) => Err(format!("exit {}: {}", s.code().unwrap_or(-1), short_err(&err.last))),
+        Ok(s) => Err(with_hint(&format!(
+            "exit {}: {}",
+            s.code().unwrap_or(-1),
+            short_err(&err.last)
+        ))),
         Err(e) => Err(format!("could not wait for yt-dlp: {e}")),
     };
     logfile::line(&format!(
@@ -1030,5 +1047,17 @@ mod tests {
         // Loose videos are never batched.
         let q = Mutex::new(VecDeque::from(vec![entry_at(0, None, false), entry_at(0, None, false)]));
         assert_eq!(take_batch(&q).len(), 1);
+    }
+
+    #[test]
+    fn a_403_says_what_to_do_about_it() {
+        let msg = with_hint("exit 1: unable to download video data: HTTP Error 403: Forbidden");
+        assert!(msg.contains("cookies"), "{msg}");
+        // Everything else is left exactly as yt-dlp said it.
+        let plain = "exit 1: Private video. Sign in if you've been granted access";
+        assert_eq!(with_hint(plain), plain);
+        // No double hinting when a message already mentions the cure.
+        let once = with_hint("403, try cookies");
+        assert_eq!(once, "403, try cookies");
     }
 }
