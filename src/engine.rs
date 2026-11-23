@@ -1,0 +1,1034 @@
+//! Everything that talks to yt-dlp. Runs on plain threads and reports back over a channel.
+//!
+//! Every message carries the id of the session that produced it. A session's receiver stays
+//! alive in a spawned task after that session ends, so without the tag a late progress line
+//! could land on the rows of a newer list.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use async_channel::Sender;
+
+use crate::logfile;
+use crate::settings::{Browser, Quality, RateLimit, SponsorBlock};
+use crate::tools::{self, Found};
+use crate::util;
+
+// ───────────────────────────── data ─────────────────────────────
+
+#[derive(Clone, PartialEq)]
+pub enum Status {
+    Queued,
+    Active,
+    Merging,
+    Done,
+    /// Already in the download archive, so yt-dlp skipped it.
+    Skipped,
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Clone)]
+pub struct Item {
+    pub id: String,
+    pub title: String,
+    pub duration: String,
+    pub status: Status,
+    pub progress: f32,
+    pub speed: String,
+    pub eta: String,
+    pub selected: bool,
+    pub thumb: Option<PathBuf>,
+    /// Playlist this video came from (becomes a subfolder); None for a single video link.
+    pub playlist: Option<String>,
+    /// 1-based position inside its playlist, used as the file name prefix.
+    pub pos: usize,
+    /// Digits `pos` is padded to. Set once the whole playlist is known.
+    pub pad: usize,
+}
+
+/// One video to download.
+#[derive(Clone)]
+pub struct Entry {
+    pub idx: usize,
+    pub id: String,
+    pub playlist: Option<String>,
+    pub pos: usize,
+    /// Zero-padding for `pos`, so a 120-video playlist sorts 001…120 instead of 1, 10, 100.
+    pub pad: usize,
+    /// Set by Retry: ignore the skip-downloaded archive for this one video.
+    pub force: bool,
+}
+
+/// Where a video ends up: `<dir>/<playlist>/` for playlists, `<dir>` for single videos.
+pub fn target_dir(dir: &std::path::Path, playlist: Option<&str>) -> PathBuf {
+    match playlist {
+        Some(p) => dir.join(util::sanitize(p)),
+        None => dir.to_path_buf(),
+    }
+}
+
+pub enum Msg {
+    /// Videos found for one link; appended to the list.
+    Items(Vec<Item>),
+    /// One link could not be read.
+    FetchError(String),
+    /// Every link has been looked up.
+    FetchDone,
+    Status(usize, Status),
+    Progress { idx: usize, p: f32, speed: String, eta: String },
+    Finished,
+}
+
+/// A message plus the id of the session that produced it.
+pub struct Envelope {
+    pub session: u64,
+    pub msg: Msg,
+}
+
+struct Chan {
+    session: u64,
+    tx: Sender<Envelope>,
+}
+
+impl Chan {
+    /// False once the UI side is gone.
+    fn send(&self, msg: Msg) -> bool {
+        self.tx.send_blocking(Envelope { session: self.session, msg }).is_ok()
+    }
+}
+
+pub enum Job {
+    /// Look up these links (videos or playlists) and report their items.
+    Fetch(Vec<String>),
+    /// Download these videos.
+    Download(Vec<Entry>),
+}
+
+#[derive(Clone)]
+pub struct Cfg {
+    pub dir: PathBuf,
+    pub quality: Quality,
+    pub format: crate::settings::Format,
+    pub parallel: usize,
+    pub subtitles: bool,
+    pub sub_langs: crate::settings::SubLang,
+    pub embed_meta: bool,
+    pub archive: Option<PathBuf>,
+    pub cookies: Browser,
+    pub limit: RateLimit,
+    pub sponsorblock: SponsorBlock,
+    pub tools: Found,
+}
+
+enum Outcome {
+    Done,
+    Skipped,
+}
+
+// ───────────────────────────── process control ─────────────────────────────
+
+#[derive(Default)]
+pub struct Control {
+    cancel: AtomicBool,
+    pids: Mutex<Vec<u32>>,
+}
+
+/// Sessions still in flight, so quitting or a panic can stop their yt-dlp children. Release
+/// builds use `panic = "abort"`, where `Drop` never runs, so a registry is the only reliable
+/// hook.
+static LIVE: Mutex<Vec<Weak<Control>>> = Mutex::new(Vec::new());
+
+pub fn track(ctl: &Arc<Control>) {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    live.retain(|w| w.strong_count() > 0);
+    live.push(Arc::downgrade(ctl));
+}
+
+/// Cancel every live session. Used by the quit handler and the panic hook.
+pub fn cancel_all() {
+    let controls: Vec<Arc<Control>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().filter_map(Weak::upgrade).collect()
+    };
+    if !controls.is_empty() {
+        logfile::line(&format!("cancel_all: stopping {} session(s)", controls.len()));
+    }
+    for c in controls {
+        c.cancel();
+    }
+}
+
+impl Control {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        for pid in self.pids.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            kill_pid(*pid);
+        }
+    }
+
+    fn add(&self, pid: u32) {
+        self.pids.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+    }
+
+    fn remove(&self, pid: u32) {
+        let mut pids = self.pids.lock().unwrap_or_else(|e| e.into_inner());
+        pids.retain(|p| *p != pid);
+    }
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        tools::hide_window(&mut cmd);
+        let _ = cmd.output();
+    }
+    #[cfg(unix)]
+    {
+        // Each child leads its own process group (see `tools::command`), so signalling the
+        // group also takes down the ffmpeg yt-dlp spawned. `killpg` rather than
+        // `kill -- -pid`, because BSD `kill` on macOS has no `--` separator.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+}
+
+fn spawn_err(e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        "yt-dlp not found. Run the setup from the app, or install it and add it to PATH.".into()
+    } else {
+        format!("Could not start yt-dlp: {e}")
+    }
+}
+
+fn short_err(e: &str) -> String {
+    e.trim_start_matches("ERROR:").trim().chars().take(140).collect()
+}
+
+fn clean_field(s: &str) -> String {
+    let s = s.trim();
+    if s.is_empty() || s == "NA" || s == "N/A" || s.starts_with("Unknown") {
+        String::new()
+    } else {
+        s.to_string()
+    }
+}
+
+/// The full command line, for the log.
+fn describe(cmd: &Command) -> String {
+    let mut s = cmd.get_program().to_string_lossy().into_owned();
+    for arg in cmd.get_args() {
+        s.push(' ');
+        let arg = arg.to_string_lossy();
+        if arg.contains(' ') {
+            s.push('"');
+            s.push_str(&arg);
+            s.push('"');
+        } else {
+            s.push_str(&arg);
+        }
+    }
+    s
+}
+
+fn ytdlp(cfg: &Cfg) -> Command {
+    let mut cmd = tools::command(cfg.tools.ytdlp.as_deref());
+    if let Some(b) = cfg.cookies.arg() {
+        cmd.args(["--cookies-from-browser", b]);
+    }
+    cmd
+}
+
+/// How many separate downloads each video in flight needs, keyed by video id and filled from
+/// yt-dlp's own "[info] <id>: Downloading 2 format(s)" line.
+type Streams = Arc<Mutex<HashMap<String, u32>>>;
+
+/// Drain a child's stderr: every line goes to the log, the last `ERROR` line is returned.
+/// When `streams` is given, yt-dlp's own "Downloading 2 format(s)" line is used to learn how
+/// many separate downloads one video needs, which is what makes the progress bar honest.
+fn collect_stderr(
+    stderr: Option<std::process::ChildStderr>,
+    tag: String,
+    streams: Option<Streams>,
+) -> std::thread::JoinHandle<Errors> {
+    std::thread::spawn(move || {
+        let mut errors = Errors::default();
+        if let Some(se) = stderr {
+            for line in BufReader::new(se).lines().map_while(Result::ok) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let (Some(n), Some(id)) = (format_count(&line), info_id(&line)) {
+                    if let Some(s) = &streams {
+                        s.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), n);
+                    }
+                }
+                if line.starts_with("ERROR") {
+                    errors.last = line.clone();
+                    errors.all.push(line.clone());
+                }
+                logfile::line(&format!("[{tag}] {line}"));
+            }
+        }
+        errors
+    })
+}
+
+/// Everything stderr told us: the last error (shown for a single failure) and every line, so a
+/// batch can work out which of its videos went wrong.
+#[derive(Default)]
+struct Errors {
+    last: String,
+    all: Vec<String>,
+}
+
+impl Errors {
+    /// The error message that names `id`, if that video is the one that failed.
+    fn for_id(&self, id: &str) -> Option<String> {
+        self.all.iter().find(|l| l.contains(id)).cloned()
+    }
+}
+
+/// `[info] 0eKVizvYSUQ: Downloading 1 format(s): 18` → "0eKVizvYSUQ".
+fn info_id(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("[info] ")?;
+    let (id, _) = rest.split_once(':')?;
+    (!id.is_empty() && !id.contains(' ')).then_some(id)
+}
+
+/// `[info] <id>: Downloading 2 format(s): 137+140` → 2. None for any other line.
+fn format_count(line: &str) -> Option<u32> {
+    let rest = line.split("Downloading ").nth(1)?;
+    let n: u32 = rest.split_whitespace().next()?.parse().ok()?;
+    rest.contains("format(s)").then_some(n).filter(|n| *n > 0)
+}
+
+// ───────────────────────────── sessions ─────────────────────────────
+
+/// Number one freshly fetched batch: drop videos already collected from an earlier link, then
+/// number what is left. Numbering before the filter leaves gaps like 01, 04, 09 in the file
+/// names, and a 120-video playlist needs three digits or `100 - …` sorts before `11 - …`.
+fn number_batch(items: Vec<Item>, playlist: Option<String>, seen: &mut HashSet<String>) -> Vec<Item> {
+    let mut items: Vec<Item> = items
+        .into_iter()
+        .filter(|it| seen.insert(it.id.clone()))
+        .collect();
+    let pad = items.len().to_string().len().max(2);
+    for (i, it) in items.iter_mut().enumerate() {
+        it.playlist = playlist.clone();
+        it.pos = i + 1;
+        it.pad = pad;
+    }
+    items
+}
+
+/// Fold the progress of one of `expected` sequential downloads into a single 0..1 bar.
+/// `stream` is how many destinations yt-dlp has announced so far (1-based).
+fn blend(stream: u32, pct: f32, expected: u32) -> f32 {
+    let expected = expected.max(1);
+    let done = stream.clamp(1, expected) - 1;
+    ((done as f32 + pct / 100.0) / expected as f32).clamp(0.0, 0.99)
+}
+
+/// Parallel fragments per download. `--limit-rate` is per connection, so 4 fragments would
+/// multiply a user's cap by four; with a cap set we stay on one connection.
+fn fragments(limit: crate::settings::RateLimit) -> &'static str {
+    if limit.arg().is_some() {
+        "1"
+    } else {
+        "4"
+    }
+}
+
+pub fn run_session(job: Job, cfg: Cfg, ctl: Arc<Control>, session: u64, tx: Sender<Envelope>) {
+    let out = Chan { session, tx };
+    match job {
+        Job::Fetch(urls) => {
+            logfile::line(&format!("session {session}: fetch {} link(s)", urls.len()));
+            let mut seen: HashSet<String> = HashSet::new();
+            for url in urls {
+                if ctl.cancelled() {
+                    break;
+                }
+                match fetch_items(&url, &cfg, &ctl) {
+                    Ok((playlist, items)) => {
+                        let items = number_batch(items, playlist, &mut seen);
+                        logfile::line(&format!(
+                            "session {session}: {url} → {} video(s)",
+                            items.len()
+                        ));
+                        if !items.is_empty() && !out.send(Msg::Items(items)) {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        logfile::line(&format!("session {session}: {url} failed: {e}"));
+                        if !out.send(Msg::FetchError(e)) {
+                            return;
+                        }
+                    }
+                }
+            }
+            out.send(Msg::FetchDone);
+        }
+        Job::Download(entries) => {
+            let workers = cfg.parallel.clamp(1, 4);
+            logfile::line(&format!(
+                "session {session}: download {} video(s), {workers} at a time",
+                entries.len()
+            ));
+            let queue = Mutex::new(VecDeque::from(entries));
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| worker(&queue, &cfg, &ctl, &out));
+                }
+            });
+            logfile::line(&format!("session {session}: download session finished"));
+            out.send(Msg::Finished);
+        }
+    }
+}
+
+fn fetch_items(url: &str, cfg: &Cfg, ctl: &Control) -> Result<(Option<String>, Vec<Item>), String> {
+    let mut cmd = ytdlp(cfg);
+    cmd.args([
+        "--flat-playlist",
+        "--no-warnings",
+        "--ignore-errors",
+        "--print",
+        "ITEM\t%(id)s\t%(title)s\t%(duration_string)s\t%(playlist_title)s",
+    ])
+    .arg(url);
+    logfile::line(&format!("run: {}", describe(&cmd)));
+
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_err)?;
+
+    let pid = child.id();
+    ctl.add(pid);
+    let err_thread =
+        collect_stderr(child.stderr.take(), format!("fetch {pid}"), None);
+
+    let mut items = Vec::new();
+    let mut playlist: Option<String> = None;
+
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let Some(rest) = line.strip_prefix("ITEM\t") else { continue };
+            let mut f = rest.splitn(4, '\t');
+            let id = f.next().unwrap_or("").to_string();
+            let title = f.next().unwrap_or("").to_string();
+            let duration = clean_field(f.next().unwrap_or(""));
+            let pl = clean_field(f.next().unwrap_or(""));
+            if id.is_empty() || id == "NA" {
+                continue;
+            }
+            if playlist.is_none() && !pl.is_empty() {
+                playlist = Some(pl);
+            }
+            items.push(Item {
+                id,
+                title: if title.is_empty() || title == "NA" { "Untitled".into() } else { title },
+                duration,
+                status: Status::Queued,
+                progress: 0.0,
+                speed: String::new(),
+                eta: String::new(),
+                selected: true,
+                thumb: None,
+                playlist: None,
+                pos: 0,
+                pad: 0,
+            });
+        }
+    }
+
+    let _ = child.wait();
+    ctl.remove(pid);
+    let err = err_thread.join().unwrap_or_default();
+
+    if ctl.cancelled() {
+        return Err("Cancelled.".into());
+    }
+    if items.is_empty() {
+        return Err(if err.last.is_empty() {
+            "No videos found at that link.".into()
+        } else {
+            short_err(&err.last)
+        });
+    }
+    Ok((playlist, items))
+}
+
+// ───────────────────────────── downloading ─────────────────────────────
+
+fn worker(queue: &Mutex<VecDeque<Entry>>, cfg: &Cfg, ctl: &Control, out: &Chan) {
+    loop {
+        if ctl.cancelled() {
+            break;
+        }
+        let batch = take_batch(queue);
+        if batch.is_empty() {
+            break;
+        }
+        // Only batch when nothing can be skipped: with the archive on, a skipped video would
+        // have to be told apart from a finished one by hand.
+        if batch.len() > 1 && cfg.archive.is_none() {
+            for (idx, status) in download_many(&batch, cfg, ctl, out) {
+                out.send(Msg::Status(idx, status));
+            }
+            continue;
+        }
+
+        let entry = &batch[0];
+        let idx = entry.idx;
+        out.send(Msg::Status(idx, Status::Active));
+
+        let status = match download_one(entry, cfg, ctl, out) {
+            Ok(Outcome::Done) => Status::Done,
+            Ok(Outcome::Skipped) => Status::Skipped,
+            Err(_) if ctl.cancelled() => Status::Cancelled,
+            Err(e) => Status::Failed(e),
+        };
+        out.send(Msg::Status(idx, status));
+    }
+}
+
+/// How many downloads one video needs: what yt-dlp announced, else the safe guess.
+fn expected_streams(streams: &Streams, id: &str, default: u32) -> u32 {
+    streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .copied()
+        .unwrap_or(default)
+        .max(1)
+}
+
+/// Everything the download commands pass except `-o`, the progress template and the URLs.
+fn option_args(cmd: &mut Command, cfg: &Cfg) {
+    cmd.args(["--no-warnings", "--no-playlist", "--retries", "5", "--fragment-retries", "5"]);
+    if let Some(container) = cfg.format.container() {
+        cmd.args(["-f", cfg.quality.format(), "--merge-output-format", container]);
+        if cfg.subtitles {
+            cmd.args([
+                "--write-subs",
+                "--write-auto-subs",
+                "--embed-subs",
+                "--sub-langs",
+                cfg.sub_langs.arg(),
+            ]);
+        }
+    } else {
+        cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0"]);
+    }
+    // `--limit-rate` is per connection, so parallel fragments would multiply the cap.
+    cmd.args(["-N", fragments(cfg.limit)]);
+    if let Some(rate) = cfg.limit.arg() {
+        cmd.args(["--limit-rate", rate]);
+    }
+    match cfg.sponsorblock {
+        SponsorBlock::Off => {}
+        SponsorBlock::Mark => {
+            cmd.args(["--sponsorblock-mark", "all"]);
+        }
+        SponsorBlock::Remove => {
+            cmd.args(["--sponsorblock-remove", "sponsor,selfpromo,interaction"]);
+        }
+    }
+    if cfg.embed_meta {
+        cmd.args(["--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg"]);
+    }
+}
+
+/// Videos to hand to one yt-dlp process. Contiguous positions of the same playlist only: the
+/// numbering comes from `--autonumber-start`, so a gap would renumber the rest of the run.
+const BATCH: usize = 6;
+
+fn take_batch(queue: &Mutex<VecDeque<Entry>>) -> Vec<Entry> {
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(first) = q.pop_front() else {
+        return Vec::new();
+    };
+    let mut batch = vec![first];
+    // Single videos have nowhere to batch to, and a retry must not share a process with
+    // anything else: it deliberately ignores the archive and wants its own verdict.
+    if batch[0].playlist.is_none() || batch[0].force {
+        return batch;
+    }
+    while batch.len() < BATCH {
+        let Some(next) = q.front() else { break };
+        let last = batch.last().expect("non-empty");
+        if next.playlist != last.playlist
+            || next.pos != last.pos + 1
+            || next.pad != last.pad
+            || next.force
+        {
+            break;
+        }
+        batch.push(q.pop_front().expect("front exists"));
+    }
+    batch
+}
+
+/// Several videos, one yt-dlp: saves a process spawn and a YouTube extraction per video, which
+/// is most of the wait between "download" and the first byte. Per-row cancel still works — the
+/// shared process is killed, and only the videos that had not started stay unfinished.
+fn download_many(batch: &[Entry], cfg: &Cfg, ctl: &Control, out: &Chan) -> Vec<(usize, Status)> {
+    let first = &batch[0];
+    let dir = target_dir(&cfg.dir, first.playlist.as_deref());
+    let pad = first.pad.max(2);
+    let template = dir.join(format!("%(autonumber)0{pad}d - %(title)s.%(ext)s"));
+
+    let mut cmd = ytdlp(cfg);
+    cmd.args(["--newline", "--ignore-errors", "--progress-template"]);
+    cmd.arg(concat!(
+        "download:PROG|%(info.id)s|%(info.format_id)s|",
+        "%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
+    ));
+    // `--ignore-errors` means the exit code no longer says whether every video made it, and a
+    // failed audio stream prints an ERROR without naming its video. After a file is fully
+    // written and merged yt-dlp prints this line, which is the only honest "done" signal.
+    // Note: this template takes bare field names; the "info." prefix belongs to progress only.
+    cmd.args(["--progress", "--print", "after_move:AFTER|%(id)s"]).arg("--autonumber-start");
+    cmd.arg(first.pos.to_string());
+    cmd.arg("-o").arg(&template);
+    option_args(&mut cmd, cfg);
+    for e in batch {
+        cmd.arg(format!("https://www.youtube.com/watch?v={}", e.id));
+    }
+    logfile::line(&format!("run: {}", describe(&cmd)));
+
+    let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = spawn_err(e);
+            return batch.iter().map(|e| (e.idx, Status::Failed(msg.clone()))).collect();
+        }
+    };
+    let pid = child.id();
+    ctl.add(pid);
+    if ctl.cancelled() {
+        kill_pid(pid);
+    }
+
+    let by_id: HashMap<String, usize> = batch.iter().map(|e| (e.id.clone(), e.idx)).collect();
+    let default_streams = if cfg.format.container().is_none() { 1 } else { 2 };
+    let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
+    let err_thread = collect_stderr(child.stderr.take(), format!("batch {pid}"), Some(streams.clone()));
+
+    // Per-row state: the formats that have started, the furthest the bar reached, and whether
+    // anything happened at all (which is how a row is told apart from one that never ran).
+    let mut formats: HashMap<String, Vec<String>> = HashMap::new();
+    let mut best: HashMap<usize, f32> = HashMap::new();
+    let mut touched: HashSet<usize> = HashSet::new();
+    let mut finished: HashSet<usize> = HashSet::new();
+    let mut last_sent = Instant::now() - Duration::from_secs(1);
+
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(id) = line.strip_prefix("AFTER|") {
+                if let Some(&idx) = by_id.get(id.trim()) {
+                    finished.insert(idx);
+                }
+                continue;
+            }
+            let Some(rest) = line.strip_prefix("PROG|") else {
+                continue;
+            };
+            let mut parts = rest.split('|');
+            let vid = parts.next().unwrap_or("").trim().to_string();
+            let format = parts.next().unwrap_or("").trim().to_string();
+            let pct = parts
+                .next()
+                .and_then(|s| s.trim().trim_end_matches('%').trim().parse::<f32>().ok());
+            let speed = clean_field(parts.next().unwrap_or(""));
+            let eta = clean_field(parts.next().unwrap_or(""));
+            let Some(&idx) = by_id.get(&vid) else { continue };
+            let seen = formats.entry(vid.clone()).or_default();
+            if !format.is_empty() && !seen.contains(&format) {
+                seen.push(format);
+            }
+            touched.insert(idx);
+            let Some(pct) = pct else { continue };
+            let expected = expected_streams(&streams, &vid, default_streams);
+            let overall = blend(seen.len().max(1) as u32, pct, expected);
+            let slot = best.entry(idx).or_insert(0.0);
+            *slot = slot.max(overall);
+            if last_sent.elapsed() >= Duration::from_millis(120) {
+                last_sent = Instant::now();
+                out.send(Msg::Progress { idx, p: *slot, speed: speed.clone(), eta: eta.clone() });
+            }
+        }
+    }
+
+    let code = child.wait().map(|s| s.code()).unwrap_or(None);
+    ctl.remove(pid);
+    let err = err_thread.join().unwrap_or_default();
+    let cancelled = ctl.cancelled();
+
+    let results: Vec<(usize, Status)> = batch
+        .iter()
+        .map(|e| {
+            let st = if cancelled {
+                Status::Cancelled
+            } else if let Some(msg) = err.for_id(&e.id) {
+                Status::Failed(short_err(&msg))
+            } else if finished.contains(&e.idx) {
+                Status::Done
+            } else {
+                // Started but never finished: a partial stream, not a success.
+                let why = short_err(&err.last);
+                match (touched.contains(&e.idx), why.is_empty()) {
+                    (true, false) => Status::Failed(why),
+                    (true, true) => Status::Failed("Stopped before the file was finished.".into()),
+                    (false, false) => Status::Failed(why),
+                    (false, true) => Status::Failed("yt-dlp did not report on this video.".into()),
+                }
+            };
+            (e.idx, st)
+        })
+        .collect();
+
+    logfile::line(&format!(
+        "batch of {} finished (exit {code:?}): {} done",
+        batch.len(),
+        results.iter().filter(|(_, s)| *s == Status::Done).count()
+    ));
+    results
+}
+/// Arguments for a single video, minus the URL itself.
+fn download_args(entry: &Entry, cfg: &Cfg, template: &std::path::Path) -> Vec<String> {
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args(["--newline", "--progress-template"]);
+    cmd.arg(concat!(
+        "download:PROG|%(info.id)s|%(info.format_id)s|",
+        "%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
+    ));
+    cmd.arg("-o").arg(template);
+    option_args(&mut cmd, cfg);
+    if let Some(archive) = &cfg.archive {
+        // A retry is an explicit "do it again", so it ignores the skip-list even when it is on:
+        // otherwise retrying a video yt-dlp had already recorded just reports "skipped".
+        if !entry.force {
+            cmd.arg("--download-archive").arg(archive);
+        }
+    }
+    cmd.get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn download_one(entry: &Entry, cfg: &Cfg, ctl: &Control, out: &Chan) -> Result<Outcome, String> {
+    let (idx, id) = (entry.idx, entry.id.as_str());
+    let dir = target_dir(&cfg.dir, entry.playlist.as_deref());
+    let name = if entry.playlist.is_some() {
+        format!("{:0width$} - %(title)s.%(ext)s", entry.pos, width = entry.pad.max(2))
+    } else {
+        "%(title)s.%(ext)s".to_string()
+    };
+    let template = dir.join(name);
+
+    let args = download_args(entry, cfg, &template);
+    let mut cmd = ytdlp(cfg);
+    cmd.args(&args);
+    cmd.arg(format!("https://www.youtube.com/watch?v={id}"));
+    logfile::line(&format!("run: {}", describe(&cmd)));
+
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_err)?;
+
+    let pid = child.id();
+    ctl.add(pid);
+    if ctl.cancelled() {
+        kill_pid(pid);
+    }
+    // How many separate downloads this video needs. yt-dlp reports it up front ("Downloading
+    // 2 format(s)"), so the bar is scaled to the truth instead of assuming video+audio: on a
+    // single-file fallback that assumption left the bar stuck at 50% until it jumped to done.
+    let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
+    let err_thread = collect_stderr(child.stderr.take(), format!("{id} {pid}"), Some(streams.clone()));
+    let started = Instant::now();
+    let default_streams = if cfg.format.container().is_none() { 1 } else { 2 };
+
+    let mut formats: Vec<String> = Vec::new();
+    let mut best = 0.0f32;
+    let mut skipped = false;
+    let mut last_sent = Instant::now() - Duration::from_secs(1);
+
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix("PROG|") {
+                let mut parts = rest.split('|');
+                let _vid = parts.next().unwrap_or("");
+                let format = parts.next().unwrap_or("").trim().to_string();
+                let pct = parts
+                    .next()
+                    .and_then(|s| s.trim().trim_end_matches('%').trim().parse::<f32>().ok());
+                let speed = clean_field(parts.next().unwrap_or(""));
+                let eta = clean_field(parts.next().unwrap_or(""));
+                // Each format that starts is one more download; yt-dlp tells us how many to
+                // expect, and the format ids it actually opens are the fallback when it doesn't.
+                if !format.is_empty() && !formats.contains(&format) {
+                    formats.push(format);
+                }
+                if let Some(pct) = pct {
+                    let expected = expected_streams(&streams, id, default_streams);
+                    best = best.max(blend(formats.len().max(1) as u32, pct, expected));
+                    // Throttle UI updates to ~8/sec per worker.
+                    if last_sent.elapsed() >= Duration::from_millis(120) {
+                        last_sent = Instant::now();
+                        out.send(Msg::Progress { idx, p: best, speed, eta });
+                    }
+                }
+            } else if line.contains("has already been recorded in the archive") {
+                skipped = true;
+            } else if line.starts_with("[download] Destination:") {
+                out.send(Msg::Status(idx, Status::Active));
+            } else if line.starts_with("[Merger]")
+                || line.starts_with("[ExtractAudio]")
+                || line.starts_with("[VideoConvertor]")
+                || line.starts_with("[EmbedThumbnail]")
+                || line.starts_with("[ThumbnailsConvertor]")
+                || line.starts_with("[Metadata]")
+                || line.starts_with("[EmbedSubtitle]")
+            {
+                out.send(Msg::Status(idx, Status::Merging));
+            }
+        }
+    }
+
+    let status = child.wait();
+    ctl.remove(pid);
+    let err = err_thread.join().unwrap_or_default();
+
+    let outcome = match status {
+        Ok(s) if s.success() => Ok(if skipped { Outcome::Skipped } else { Outcome::Done }),
+        Ok(s) => Err(format!("exit {}: {}", s.code().unwrap_or(-1), short_err(&err.last))),
+        Err(e) => Err(format!("could not wait for yt-dlp: {e}")),
+    };
+    logfile::line(&format!(
+        "{id}: {} in {:.1}s",
+        match &outcome {
+            Ok(Outcome::Done) => "done".to_string(),
+            Ok(Outcome::Skipped) => "already in archive".to_string(),
+            Err(e) => e.clone(),
+        },
+        started.elapsed().as_secs_f32()
+    ));
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::process::Child;
+
+    /// A child that would outlive the test if nothing stopped it.
+    fn sleeper() -> Child {
+        let mut cmd = if cfg!(windows) {
+            let mut c = tools::command(Some(Path::new("cmd")));
+            // `ping` is the portable sleep on Windows and gives us a grandchild to worry about.
+            c.args(["/c", "ping", "-n", "60", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = tools::command(Some(Path::new("sleep")));
+            c.arg("60");
+            c
+        };
+        cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn")
+    }
+
+    fn item(id: &str) -> Item {
+        Item {
+            id: id.into(),
+            title: id.into(),
+            duration: String::new(),
+            status: Status::Queued,
+            progress: 0.0,
+            speed: String::new(),
+            eta: String::new(),
+            selected: true,
+            thumb: None,
+            playlist: None,
+            pos: 0,
+            pad: 0,
+        }
+    }
+
+    fn wait_dead(child: &mut Child) -> bool {
+        for _ in 0..50 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    #[test]
+    fn cancel_actually_stops_the_child_process() {
+        let mut child = sleeper();
+        let pid = child.id();
+        let ctl = Control::default();
+        ctl.add(pid);
+        std::thread::sleep(Duration::from_millis(300));
+        ctl.cancel();
+        assert!(ctl.cancelled());
+        assert!(wait_dead(&mut child), "cancel left pid {pid} running");
+    }
+
+    #[test]
+    fn a_finished_child_is_dropped_from_the_cancel_list() {
+        let ctl = Control::default();
+        ctl.add(4242);
+        ctl.remove(4242);
+        assert!(ctl.pids.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn numbering_has_no_gaps_and_pads_by_playlist_length() {
+        let mut seen = HashSet::new();
+        let first = number_batch(vec![item("a"), item("b"), item("c")], Some("Mix".into()), &mut seen);
+        assert_eq!(first.iter().map(|i| i.pos).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(first[0].pad, 2, "three videos still get two digits");
+
+        // Second link repeats b and c: the survivors are numbered 1..n, not 3..n.
+        let second = number_batch(vec![item("b"), item("c"), item("d")], Some("Mix".into()), &mut seen);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, "d");
+        assert_eq!(second[0].pos, 1);
+        assert_eq!(second[0].pad, 2);
+    }
+
+    #[test]
+    fn a_long_playlist_gets_three_digit_prefixes() {
+        let mut seen = HashSet::new();
+        let many: Vec<Item> = (0..120).map(|i| item(&format!("v{i}"))).collect();
+        let out = number_batch(many, Some("Long".into()), &mut seen);
+        assert_eq!(out[0].pad, 3);
+        assert_eq!(out[99].pos, 100);
+        // What the -o template produces for the hundredth video.
+        assert_eq!(format!("{:0width$} - x.mp4", out[99].pos, width = out[99].pad.max(2)),
+                   "100 - x.mp4");
+        assert_eq!(format!("{:0width$} - x.mp4", out[8].pos, width = out[8].pad.max(2)),
+                   "009 - x.mp4");
+    }
+
+    #[test]
+    fn a_rate_limit_turns_off_parallel_fragments() {
+        use crate::settings::RateLimit;
+        assert_eq!(fragments(RateLimit::Off), "4");
+        assert_eq!(fragments(RateLimit::M5), "1");
+    }
+
+    #[test]
+    fn the_bar_is_scaled_to_the_real_number_of_streams() {
+        // Single-file fallback: yt-dlp says "Downloading 1 format(s)", so 50% of the file is
+        // 50% of the bar — the old assumption of two streams parked it there.
+        assert!((blend(1, 50.0, 1) - 0.50).abs() < 1e-3);
+        assert!((blend(1, 100.0, 1) - 0.99).abs() < 1e-3);
+        // Merged download: video stream fills the first half, audio the second.
+        assert!((blend(1, 100.0, 2) - 0.50).abs() < 1e-3);
+        assert!((blend(2, 0.0, 2) - 0.50).abs() < 1e-3);
+        assert!((blend(2, 50.0, 2) - 0.75).abs() < 1e-3);
+        // Never 100% before the file is actually merged and written.
+        assert!(blend(2, 100.0, 2) <= 0.99);
+        // A stale stream count can never push the bar past its range.
+        assert!(blend(5, 100.0, 2) <= 0.99);
+    }
+
+    #[test]
+    fn stream_count_is_read_from_ytdlps_own_line() {
+        assert_eq!(format_count("[info] 0eKVizvYSUQ: Downloading 1 format(s): 18"), Some(1));
+        assert_eq!(
+            format_count("[info] 0eKVizvYSUQ: Downloading 2 format(s): 137+140"),
+            Some(2)
+        );
+        assert_eq!(format_count("[download] Destination: x.mp4"), None);
+        assert_eq!(format_count("[info] Downloading 0 format(s)"), None);
+        assert_eq!(format_count("Downloading playlist"), None);
+    }
+
+    fn cfg_for_tests() -> Cfg {
+        Cfg {
+            dir: std::path::PathBuf::from("out"),
+            quality: Quality::Best,
+            format: crate::settings::Format::Mp4,
+            parallel: 1,
+            subtitles: false,
+            sub_langs: crate::settings::SubLang::English,
+            embed_meta: false,
+            archive: None,
+            cookies: Browser::None,
+            limit: RateLimit::Off,
+            sponsorblock: SponsorBlock::Off,
+            tools: Found::default(),
+        }
+    }
+
+    fn entry_at(pos: usize, playlist: Option<&str>, force: bool) -> Entry {
+        Entry {
+            idx: pos,
+            id: format!("id{pos:011}"),
+            playlist: playlist.map(str::to_string),
+            pos,
+            pad: 2,
+            force,
+        }
+    }
+
+    #[test]
+    fn a_retry_ignores_the_skip_list_but_a_normal_run_does_not() {
+        let mut cfg = cfg_for_tests();
+        cfg.archive = Some(std::path::PathBuf::from("seen.txt"));
+        let dir = std::path::PathBuf::from("C:/out");
+        let plain = download_args(&entry_at(1, None, false), &cfg, &dir.join("v.mp4"));
+        assert!(plain.iter().any(|a| a == "--download-archive"), "{plain:?}");
+        let retry = download_args(&entry_at(1, None, true), &cfg, &dir.join("v.mp4"));
+        assert!(!retry.iter().any(|a| a == "--download-archive"), "{retry:?}");
+    }
+
+    #[test]
+    fn batches_stop_at_gaps_other_playlists_and_retries() {
+        let q = Mutex::new(VecDeque::from(vec![
+            entry_at(3, Some("P"), false),
+            entry_at(4, Some("P"), false),
+            entry_at(6, Some("P"), false), // gap: 5 missing
+            entry_at(7, Some("P"), false),
+        ]));
+        let first = take_batch(&q);
+        assert_eq!(first.iter().map(|e| e.pos).collect::<Vec<_>>(), vec![3, 4]);
+        assert_eq!(q.lock().unwrap().len(), 2);
+
+        // A retry must not ride along in someone else's process.
+        let q = Mutex::new(VecDeque::from(vec![
+            entry_at(1, Some("P"), false),
+            entry_at(2, Some("P"), true),
+        ]));
+        assert_eq!(take_batch(&q).len(), 1);
+
+        // Loose videos are never batched.
+        let q = Mutex::new(VecDeque::from(vec![entry_at(0, None, false), entry_at(0, None, false)]));
+        assert_eq!(take_batch(&q).len(), 1);
+    }
+}

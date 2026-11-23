@@ -1,0 +1,50 @@
+[package]
+name = "ytgrab"
+version = "0.3.0"
+edition = "2021"
+description = "A fast, friendly YouTube video and playlist downloader"
+authors = ["Aino"]
+
+[dependencies]
+gpui = "0.2"
+async-channel = "2"
+dirs = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["native-certs"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tar = "0.4"
+xz2 = { version = "0.1", features = ["static"] }
+flate2 = "1"
+unicode-segmentation = "1"
+notify-rust = "4"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Time"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# xattr 0.2.3 (pulled in by gpui) fails to build on Linux with recent libc releases
+# because it references libc::ENOATTR. The vendored copy uses ENODATA instead.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
+
+# ── Installers: `cargo install cargo-packager --locked`, then `cargo packager --release` ──
+# Builds the formats native to the OS you run it on (NSIS .exe on Windows,
+# .app/.dmg on macOS, .deb/AppImage on Linux). Output goes to ./dist.
+[package.metadata.packager]
+product-name = "ytgrab"
+identifier = "dev.aino.ytgrab"
+category = "Utility"
+before-packaging-command = "cargo build --release"
+out-dir = "dist"
+icons = ["assets/icon.png", "assets/icon.ico", "assets/icon.icns"]

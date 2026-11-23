@@ -1,0 +1,242 @@
+//! Small pure helpers, kept free of GPUI so they can be unit-tested on their own.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn looks_like_url(s: &str) -> bool {
+    let s = s.trim();
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+pub fn is_youtube(s: &str) -> bool {
+    looks_like_url(s) && (s.contains("youtube.com/") || s.contains("youtu.be/"))
+}
+
+/// Every http(s) link in `text`, in order, without duplicates. Links can be separated by
+/// spaces, tabs, newlines or commas, so a pasted list "just works".
+pub fn split_urls(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tok in text.split(|c: char| c.is_whitespace() || c == ',') {
+        let tok = tok.trim();
+        if looks_like_url(tok) && !out.iter().any(|u| u == tok) {
+            out.push(tok.to_string());
+        }
+    }
+    out
+}
+
+/// True when the text is made of links and nothing else.
+pub fn only_urls(text: &str) -> bool {
+    let mut any = false;
+    for tok in text.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()) {
+        if !looks_like_url(tok) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// Make a string safe to use as a single folder name on every OS.
+pub fn sanitize(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if "/\\:*?\"<>|".contains(c) || c.is_control() { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim().trim_end_matches('.').to_string();
+    if cleaned.is_empty() {
+        "playlist".into()
+    } else {
+        cleaned
+    }
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Byte offset of the start of the word before `offset`.
+pub fn prev_word(s: &str, offset: usize) -> usize {
+    let end = offset.min(s.len());
+    let chars: Vec<(usize, char)> = s[..end].char_indices().collect();
+    let mut i = chars.len();
+    while i > 0 && !is_word(chars[i - 1].1) {
+        i -= 1;
+    }
+    while i > 0 && is_word(chars[i - 1].1) {
+        i -= 1;
+    }
+    if i == chars.len() {
+        end
+    } else {
+        chars[i].0
+    }
+}
+
+/// Byte offset of the end of the word after `offset`.
+pub fn next_word(s: &str, offset: usize) -> usize {
+    let start = offset.min(s.len());
+    let mut end = start;
+    let mut in_word = false;
+    for (i, c) in s[start..].char_indices() {
+        if is_word(c) {
+            in_word = true;
+        } else if in_word {
+            return start + i;
+        }
+        end = start + i + c.len_utf8();
+    }
+    end
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Days since 1970-01-01 → (year, month, day). Howard Hinnant's algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn utc_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32)
+}
+
+/// (year, month, day, hour, minute) in the machine's own timezone.
+#[cfg(unix)]
+fn local_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
+    let t = secs as libc::time_t;
+    // SAFETY: `localtime_r` writes into `tm`, which we own and which nothing else sees.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return utc_parts(secs);
+        }
+        (tm.tm_year as i64 + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32, tm.tm_hour as u32, tm.tm_min as u32)
+    }
+}
+
+/// (year, month, day, hour, minute) in the machine's own timezone, daylight saving included.
+#[cfg(windows)]
+fn local_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000; // 100ns ticks from 1601 to 1970
+    let ticks = secs.saturating_mul(10_000_000).saturating_add(UNIX_EPOCH_FILETIME);
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+
+    // SAFETY: both SYSTEMTIMEs are ours; a null timezone means "the current one".
+    unsafe {
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        let mut local: SYSTEMTIME = std::mem::zeroed();
+        if FileTimeToSystemTime(&ft, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0
+        {
+            return utc_parts(secs);
+        }
+        (
+            local.wYear as i64,
+            local.wMonth as u32,
+            local.wDay as u32,
+            local.wHour as u32,
+            local.wMinute as u32,
+        )
+    }
+}
+
+/// "2026-11-21 14:05", rendered in whatever zone the caller asks for. Kept private: the
+/// only two callers are `format_local` here and the tests that pin the calendar maths.
+fn format_at(secs: u64, local: bool) -> String {
+    let (y, m, d, h, min) = if local { local_parts(secs) } else { utc_parts(secs) };
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}")
+}
+
+/// "2026-11-21 16:05" in local time: what History and the log show, since that is what the
+/// file explorer next to them shows.
+pub fn format_local(secs: u64) -> String {
+    format_at(secs, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_links_from_any_separator() {
+        let t = "https://youtu.be/a  https://youtu.be/b\nhttps://youtu.be/a,https://youtu.be/c";
+        assert_eq!(
+            split_urls(t),
+            vec!["https://youtu.be/a", "https://youtu.be/b", "https://youtu.be/c"]
+        );
+        assert!(split_urls("hello world").is_empty());
+    }
+
+    #[test]
+    fn only_urls_rejects_mixed_text() {
+        assert!(only_urls("https://youtu.be/a https://youtu.be/b"));
+        assert!(!only_urls("watch this https://youtu.be/a"));
+        assert!(!only_urls("   "));
+    }
+
+    #[test]
+    fn youtube_detection() {
+        assert!(is_youtube("https://www.youtube.com/watch?v=x"));
+        assert!(is_youtube("https://youtu.be/x"));
+        assert!(!is_youtube("https://example.com/watch"));
+        assert!(!is_youtube("youtube.com/watch"));
+    }
+
+    #[test]
+    fn sanitize_folder_names() {
+        assert_eq!(sanitize("A/B: C?"), "A_B_ C_");
+        assert_eq!(sanitize("..."), "playlist");
+        assert_eq!(sanitize("  Mix.  "), "Mix");
+    }
+
+    #[test]
+    fn word_boundaries() {
+        let s = "watch?v=abc&list=xyz";
+        assert_eq!(prev_word(s, s.len()), 17);
+        assert_eq!(prev_word(s, 17), 12);
+        assert_eq!(prev_word(s, 0), 0);
+        assert_eq!(next_word(s, 0), 5);
+        assert_eq!(next_word(s, 5), 7);
+        assert_eq!(next_word(s, 7), 11);
+        assert_eq!(next_word(s, s.len()), s.len());
+        assert_eq!(prev_word("héllo wörld", "héllo wörld".len()), "héllo ".len());
+    }
+
+    #[test]
+    fn utc_formatting() {
+        assert_eq!(format_at(0, false), "1970-01-01 00:00");
+        assert_eq!(format_at(1_700_000_000, false), "2023-11-14 22:13");
+        assert_eq!(format_at(1_709_164_800, false), "2024-02-29 00:00"); // leap day
+    }
+
+    #[test]
+    fn local_time_is_a_whole_number_of_minutes_off_utc() {
+        let secs = 1_700_000_000u64;
+        let (uy, um, ud, uh, umin) = utc_parts(secs);
+        let (ly, lm, ld, lh, lmin) = local_parts(secs);
+        let utc = ((((uy) * 12 + um as i64) * 31 + ud as i64) * 24 + uh as i64) * 60
+            + umin as i64;
+        let local = ((((ly) * 12 + lm as i64) * 31 + ld as i64) * 24 + lh as i64) * 60
+            + lmin as i64;
+        let diff = (local - utc).abs();
+        // Any real timezone is within 14 hours, and daylight saving shifts by whole minutes.
+        assert!(diff <= 14 * 60, "local {local} vs utc {utc}");
+        assert_eq!(format_local(secs).len(), format_at(secs, false).len());
+    }
+}
