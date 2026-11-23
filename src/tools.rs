@@ -169,6 +169,9 @@ pub struct Found {
     pub ytdlp: Option<PathBuf>,
     pub ffmpeg: Option<PathBuf>,
     pub deno: Option<PathBuf>,
+    /// The optional fast engine (github.com/fitzypopper/ytgrab-rs). It ships no Windows or
+    /// macOS build, so it is never downloaded here — presence is whatever the user installed.
+    pub grab: Option<PathBuf>,
 }
 
 impl Found {
@@ -210,7 +213,26 @@ fn find(tool: Tool) -> Option<PathBuf> {
 }
 
 pub fn detect() -> Found {
-    Found { ytdlp: find(Tool::YtDlp), ffmpeg: find(Tool::Ffmpeg), deno: find(Tool::Deno) }
+    Found {
+        ytdlp: find(Tool::YtDlp),
+        ffmpeg: find(Tool::Ffmpeg),
+        deno: find(Tool::Deno),
+        grab: find_grab(),
+    }
+}
+
+/// Look for the fast engine under both names it can carry, in our bin folder and on PATH.
+fn find_grab() -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "ytgrab.exe" } else { "ytgrab" };
+    let managed = bin_dir().join(exe);
+    if managed.is_file() {
+        return Some(managed);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(exe))
+        .find(|p| p.is_file())
+        .filter(|p| p != &std::env::current_exe().unwrap_or_default())
 }
 
 // ───────────────────────────── running tools ─────────────────────────────

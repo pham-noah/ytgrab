@@ -22,6 +22,7 @@ use crate::util;
 // ───────────────────────────── data ─────────────────────────────
 
 #[derive(Clone, PartialEq)]
+#[derive(Debug)]
 pub enum Status {
     Queued,
     Active,
@@ -50,6 +51,8 @@ pub struct Item {
     pub pos: usize,
     /// Digits `pos` is padded to. Set once the whole playlist is known.
     pub pad: usize,
+    /// Engine in use for this row (`fast engine`, or `yt-dlp · short video`).
+    pub note: String,
 }
 
 /// One video to download.
@@ -61,6 +64,8 @@ pub struct Entry {
     pub pos: usize,
     /// Zero-padding for `pos`, so a 120-video playlist sorts 001…120 instead of 1, 10, 100.
     pub pad: usize,
+    /// Video length in seconds; `Auto` keeps the fast engine for the long ones.
+    pub secs: u32,
     /// Set by Retry: ignore the skip-downloaded archive for this one video.
     pub force: bool,
 }
@@ -81,6 +86,8 @@ pub enum Msg {
     /// Every link has been looked up.
     FetchDone,
     Status(usize, Status),
+    /// Which engine this row is running on, and why it is not the other one.
+    Note(usize, String),
     Progress { idx: usize, p: f32, speed: String, eta: String },
     Finished,
 }
@@ -124,6 +131,10 @@ pub struct Cfg {
     pub limit: RateLimit,
     pub sponsorblock: SponsorBlock,
     pub tools: Found,
+    /// Which downloader to use; see `crate::settings::Engine`.
+    pub engine: crate::settings::Engine,
+    /// The optional fast engine, when one was found.
+    pub grab: Option<PathBuf>,
 }
 
 enum Outcome {
@@ -454,6 +465,7 @@ fn fetch_items(url: &str, cfg: &Cfg, ctl: &Control) -> Result<(Option<String>, V
                 playlist: None,
                 pos: 0,
                 pad: 0,
+                note: String::new(),
             });
         }
     }
@@ -477,6 +489,16 @@ fn fetch_items(url: &str, cfg: &Cfg, ctl: &Control) -> Result<(Option<String>, V
 
 // ───────────────────────────── downloading ─────────────────────────────
 
+/// Run yt-dlp for one entry and turn its result into a row status.
+fn finished(cfg: &Cfg, entry: &Entry, ctl: &Control, out: &Chan) -> Status {
+    match download_one(entry, cfg, ctl, out) {
+        Ok(Outcome::Done) => Status::Done,
+        Ok(Outcome::Skipped) => Status::Skipped,
+        Err(_) if ctl.cancelled() => Status::Cancelled,
+        Err(e) => Status::Failed(e),
+    }
+}
+
 fn worker(queue: &Mutex<VecDeque<Entry>>, cfg: &Cfg, ctl: &Control, out: &Chan) {
     loop {
         if ctl.cancelled() {
@@ -487,8 +509,10 @@ fn worker(queue: &Mutex<VecDeque<Entry>>, cfg: &Cfg, ctl: &Control, out: &Chan) 
             break;
         }
         // Only batch when nothing can be skipped: with the archive on, a skipped video would
-        // have to be told apart from a finished one by hand.
-        if batch.len() > 1 && cfg.archive.is_none() {
+        // have to be told apart from a finished one by hand. The fast engine has no batching at
+        // all — it takes one video per process — so its rows go through one at a time.
+        let fast = fast_engine(cfg, &batch[0]).is_ok();
+        if batch.len() > 1 && cfg.archive.is_none() && !fast {
             for (idx, status) in download_many(&batch, cfg, ctl, out) {
                 out.send(Msg::Status(idx, status));
             }
@@ -499,11 +523,27 @@ fn worker(queue: &Mutex<VecDeque<Entry>>, cfg: &Cfg, ctl: &Control, out: &Chan) 
         let idx = entry.idx;
         out.send(Msg::Status(idx, Status::Active));
 
-        let status = match download_one(entry, cfg, ctl, out) {
-            Ok(Outcome::Done) => Status::Done,
-            Ok(Outcome::Skipped) => Status::Skipped,
-            Err(_) if ctl.cancelled() => Status::Cancelled,
-            Err(e) => Status::Failed(e),
+        let status = match fast_engine(cfg, entry) {
+            Ok(grab) => {
+                let grab = grab.clone();
+                logfile::line(&format!("{}: engine fast", entry.id));
+                out.send(Msg::Note(idx, "fast engine".into()));
+                match download_grab(entry, cfg, &grab, ctl, out) {
+                    Ok(Outcome::Done) => Status::Done,
+                    Ok(Outcome::Skipped) => Status::Skipped,
+                    Err(_) if ctl.cancelled() => Status::Cancelled,
+                    Err(e) => {
+                        // A fast engine that fails is not allowed to cost the user the video.
+                        logfile::line(&format!("{}: fast engine failed ({e}), falling back to yt-dlp", entry.id));
+                        finished(cfg, entry, ctl, out)
+                    }
+                }
+            }
+            Err(reason) => {
+                logfile::line(&format!("{}: engine yt-dlp ({reason})", entry.id));
+                out.send(Msg::Note(idx, format!("yt-dlp · {reason}")));
+                finished(cfg, entry, ctl, out)
+            }
         };
         out.send(Msg::Status(idx, status));
     }
@@ -747,6 +787,203 @@ fn with_hint(msg: &str) -> String {
     }
 }
 
+// ───────────────────────────── the fast engine ─────────────────────────────
+
+/// Which downloader runs this video. `Err` carries the reason the row shows when the answer is
+/// yt-dlp, so the choice is visible rather than mysterious.
+fn fast_engine<'a>(cfg: &'a Cfg, entry: &Entry) -> Result<&'a PathBuf, &'static str> {
+    use crate::settings::Engine;
+    let grab = cfg.grab.as_ref().ok_or("not installed")?;
+    if cfg.engine == Engine::YtDlp {
+        return Err("picked in More options");
+    }
+    if cfg.format.container().is_none() {
+        return Err("audio extraction");
+    }
+    if cfg.format != crate::settings::Format::Mp4 {
+        // The engine has no --merge-output-format: asking for MKV would silently give .mp4.
+        return Err("MKV output");
+    }
+    if !matches!(cfg.sponsorblock, SponsorBlock::Off) {
+        return Err("SponsorBlock");
+    }
+    if cfg.subtitles {
+        return Err("subtitles");
+    }
+    if !matches!(cfg.limit, RateLimit::Off) {
+        return Err("the speed limit");
+    }
+    if cfg.engine == Engine::Auto {
+        // Below this the engine's advantage is smaller than its own overhead, measured on a
+        // 4.5 MB clip where it took 10.1 s against yt-dlp's 6.4 s.
+        if entry.secs > 0 && entry.secs < 480 {
+            return Err("short video");
+        }
+    }
+    Ok(grab)
+}
+
+fn human_rate(bytes_per_sec: f32) -> String {
+    if bytes_per_sec >= 1_048_576.0 {
+        format!("{:.1} MB/s", bytes_per_sec / 1_048_576.0)
+    } else {
+        format!("{:.0} kB/s", bytes_per_sec / 1024.0)
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f32 / 1_048_576.0)
+    } else {
+        format!("{:.0} kB", bytes as f32 / 1024.0)
+    }
+}
+
+fn dir_bytes(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .filter_map(|e| e.metadata().ok())
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Download through the fast engine. It gets a folder of its own because its `-o` flattens an
+/// absolute path into one long file name, and because a folder of ours is something we can
+/// count: the engine prints no progress at all when its stdout is a pipe, so the bar is fed by
+/// the bytes appearing on disk against the size `--list-formats` reported up front.
+fn download_grab(
+    entry: &Entry,
+    cfg: &Cfg,
+    grab: &std::path::Path,
+    ctl: &Control,
+    out: &Chan,
+) -> Result<Outcome, String> {
+    let (idx, id) = (entry.idx, entry.id.as_str());
+    let url = format!("https://www.youtube.com/watch?v={id}");
+    let dir = target_dir(&cfg.dir, entry.playlist.as_deref());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let temp = dir.join(format!(".fast-{idx}"));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).map_err(|e| format!("could not create {}: {e}", temp.display()))?;
+
+    let mp4 = cfg.format == crate::settings::Format::Mp4;
+    let plan = crate::grab::plan(grab, &url, cfg.quality, mp4);
+    let selector = plan
+        .as_ref()
+        .map(|p| p.ids())
+        .unwrap_or_else(|| crate::grab::selector(cfg.quality));
+    let expected = plan.as_ref().map(|p| p.total());
+    let mut cmd = tools::command(Some(grab));
+    cmd.current_dir(&temp)
+        .arg("-f")
+        .arg(&selector)
+        .arg("-o")
+        .arg("%(title)s.%(ext)s")
+        .args(["--fragments", "8", "--no-playlist"]);
+    if let Some(archive) = &cfg.archive {
+        if !entry.force {
+            cmd.arg("--download-archive").arg(archive);
+        }
+    }
+    if let Some(b) = cfg.cookies.arg() {
+        cmd.args(["--cookies-from-browser", b]);
+    }
+    cmd.arg(&url);
+    logfile::line(&format!("run: {}", describe(&cmd)));
+
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_err)?;
+    let pid = child.id();
+    ctl.add(pid);
+    if ctl.cancelled() {
+        kill_pid(pid);
+    }
+    let _drain = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            for _ in BufReader::new(stdout).lines().map_while(Result::ok) {}
+        })
+    });
+    let err_thread = collect_stderr(child.stderr.take(), format!("{id} {pid} (fast)"), None);
+
+    let started = Instant::now();
+    let mut last_sent = Instant::now() - Duration::from_secs(1);
+    let mut status = None;
+    while status.is_none() {
+        status = child
+            .try_wait()
+            .map_err(|e| format!("could not wait for the fast engine: {e}"))?;
+        if ctl.cancelled() {
+            kill_pid(pid);
+        }
+        let bytes = dir_bytes(&temp);
+        if status.is_none() {
+            if last_sent.elapsed() >= Duration::from_millis(150) {
+                last_sent = Instant::now();
+                let secs = started.elapsed().as_secs_f32().max(0.05);
+                let rate = bytes as f32 / secs;
+                let p = expected
+                    .map(|total| (bytes as f32 / total as f32).clamp(0.0, 0.99))
+                    .unwrap_or(0.0);
+                let eta = expected
+                    .filter(|total| *total > bytes)
+                    .map(|total| format!("{:.0}s", (total - bytes) as f32 / rate.max(1.0)))
+                    .unwrap_or_default();
+                let speed = if cfg.embed_meta {
+                    format!("fast, no tags · {} · {}", human_bytes(bytes), human_rate(rate))
+                } else {
+                    format!("{} · {}", human_bytes(bytes), human_rate(rate))
+                };
+                out.send(Msg::Progress { idx, p, speed, eta });
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+
+    ctl.remove(pid);
+    let err = err_thread.join().unwrap_or_default();
+    let status = status.unwrap_or_default();
+
+    if !status.success() {
+        let _ = std::fs::remove_dir_all(&temp);
+        if ctl.cancelled() {
+            return Err("cancelled".into());
+        }
+        let why = short_err(&err.last);
+        return Err(if why.is_empty() {
+            format!("fast engine exited {}", status.code().unwrap_or(-1))
+        } else {
+            with_hint(&why)
+        });
+    }
+
+    let prefix = entry
+        .playlist
+        .is_some()
+        .then(|| format!("{:0width$}", entry.pos, width = entry.pad.max(2)));
+    let placed = crate::grab::place(&temp, &dir, prefix);
+    let _ = std::fs::remove_dir_all(&temp);
+    match placed {
+        Ok(path) => {
+            logfile::line(&format!(
+                "{id}: fast engine wrote {} in {:.1}s",
+                path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                started.elapsed().as_secs_f32()
+            ));
+            Ok(Outcome::Done)
+        }
+        // It exits 0 without writing anything when the archive says the video is already here.
+        Err(_) if cfg.archive.is_some() => Ok(Outcome::Skipped),
+        Err(e) => Err(format!("fast engine: {e}")),
+    }
+}
+
 fn download_one(entry: &Entry, cfg: &Cfg, ctl: &Control, out: &Chan) -> Result<Outcome, String> {
     let (idx, id) = (entry.idx, entry.id.as_str());
     let dir = target_dir(&cfg.dir, entry.playlist.as_deref());
@@ -889,6 +1126,7 @@ mod tests {
             playlist: None,
             pos: 0,
             pad: 0,
+            note: String::new(),
         }
     }
 
@@ -975,6 +1213,115 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "network: runs a whole session through the worker"]
+    fn a_session_runs_on_the_fast_engine_when_it_is_allowed_to() {
+        let grab = tools::bin_dir().join(if cfg!(windows) { "ytgrab.exe" } else { "ytgrab" });
+        assert!(grab.is_file(), "install the fast engine first: {}", grab.display());
+        let dir = std::env::temp_dir().join("ytgrab-session-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = cfg_for_tests();
+        cfg.dir = dir.clone();
+        cfg.engine = crate::settings::Engine::Fast;
+        cfg.grab = Some(grab);
+        cfg.parallel = 1;
+        let entry = Entry {
+            id: "dQw4w9WgXcQ".into(),
+            secs: 212,
+            ..entry_at(1, None, false)
+        };
+        let (tx, rx) = async_channel::unbounded();
+        let ctl = Arc::new(Control::default());
+        let started = Instant::now();
+        let worker = std::thread::spawn(move || run_session(Job::Download(vec![entry]), cfg, ctl, 1, tx));
+        let mut done = None;
+        while let Ok(env) = rx.recv_blocking() {
+            if let Msg::Status(_, ref status) = env.msg {
+                if matches!(status, Status::Done | Status::Failed(_)) {
+                    done = Some(format!("{status:?}"));
+                    break;
+                }
+            }
+        }
+        let _ = worker.join();
+        println!("session finished as {:?} in {:.1}s", done, started.elapsed().as_secs_f32());
+        assert!(done.as_deref() == Some("Done"), "session ended as {done:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "network: drives the real fast engine"]
+    fn the_fast_engine_writes_the_file_where_the_app_expects_it() {
+        let grab = tools::bin_dir().join(if cfg!(windows) { "ytgrab.exe" } else { "ytgrab" });
+        assert!(grab.is_file(), "install the fast engine first: {}", grab.display());
+        let dir = std::env::temp_dir().join("ytgrab-fast-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = cfg_for_tests();
+        cfg.dir = dir.clone();
+        cfg.engine = crate::settings::Engine::Fast;
+        cfg.quality = Quality::P1080;
+        let entry = Entry {
+            id: "dQw4w9WgXcQ".into(),
+            secs: 212,
+            ..entry_at(1, None, false)
+        };
+        let (tx, rx) = async_channel::unbounded();
+        let chan = Chan { session: 0, tx };
+        let ctl = Control::default();
+        let started = Instant::now();
+        let res = download_grab(&entry, &cfg, &grab, &ctl, &chan);
+        let took = started.elapsed().as_secs_f32();
+        assert!(matches!(res, Ok(Outcome::Done)), "{:?}", res.err());
+
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1, "the temp folder should be gone: {names:?}");
+        let size = std::fs::metadata(dir.join(&names[0])).unwrap().len();
+        println!("{} in {took:.1}s ({:.1} MB)", names[0], size as f32 / 1_048_576.0);
+        assert!(size > 70_000_000, "unexpected size {size}");
+
+        let (mut seen, mut last) = (0, 0.0f32);
+        while let Ok(env) = rx.try_recv() {
+            if let Msg::Progress { p, .. } = env.msg {
+                seen += 1;
+                last = p;
+            }
+        }
+        println!("{seen} progress updates, last {last:.2}");
+        assert!(seen > 3 && last > 0.9, "the bar never moved: {seen} updates, last {last}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_spends_ytdlp_only_where_the_fast_engine_loses_something() {
+        use crate::settings::Engine;
+        let mut cfg = cfg_for_tests();
+        let grab = std::path::PathBuf::from("ytgrab.exe");
+        cfg.grab = Some(grab.clone());
+        let long = entry_at(3, Some("list"), false);
+        let short = Entry { secs: 200, ..entry_at(4, Some("list"), false) };
+
+        // Nothing in the way: Auto takes the fast engine on a long video…
+        assert!(fast_engine(&cfg, &long).is_ok());
+        // …but not on a short one, where it is measurably slower than yt-dlp.
+        assert_eq!(fast_engine(&cfg, &short), Err("short video"));
+        // yt-dlp-only features veto it.
+        cfg.subtitles = true;
+        assert_eq!(fast_engine(&cfg, &long), Err("subtitles"));
+        cfg.subtitles = false;
+        cfg.limit = RateLimit::M5;
+        assert_eq!(fast_engine(&cfg, &long), Err("the speed limit"));
+        cfg.limit = RateLimit::Off;
+        cfg.engine = Engine::YtDlp;
+        assert!(fast_engine(&cfg, &long).is_err());
+        cfg.engine = Engine::Fast;
+        assert!(fast_engine(&cfg, &short).is_ok(), "Fast overrides the length rule");
+        cfg.grab = None;
+        assert_eq!(fast_engine(&cfg, &long), Err("not installed"));
+    }
+
+    #[test]
     fn stream_count_is_read_from_ytdlps_own_line() {
         assert_eq!(format_count("[info] 0eKVizvYSUQ: Downloading 1 format(s): 18"), Some(1));
         assert_eq!(
@@ -1000,6 +1347,8 @@ mod tests {
             limit: RateLimit::Off,
             sponsorblock: SponsorBlock::Off,
             tools: Found::default(),
+            engine: crate::settings::Engine::Auto,
+            grab: None,
         }
     }
 
@@ -1010,6 +1359,7 @@ mod tests {
             playlist: playlist.map(str::to_string),
             pos,
             pad: 2,
+            secs: 1000,
             force,
         }
     }

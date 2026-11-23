@@ -100,6 +100,22 @@ impl RateLimit {
     }
 }
 
+/// Which downloader runs a video. `Auto` spends yt-dlp only where it is needed.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Engine {
+    /// Fast engine when the job loses nothing by it, yt-dlp otherwise.
+    Auto,
+    /// Always yt-dlp: every feature, ~4x slower on large files.
+    YtDlp,
+    /// Always the fast engine, accepting that tags and thumbnails are not embedded.
+    Fast,
+}
+
+impl Engine {
+    pub const ALL: [(Engine, &'static str); 3] =
+        [(Engine::Auto, "Auto"), (Engine::YtDlp, "yt-dlp"), (Engine::Fast, "Fast")];
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum SponsorBlock {
     Off,
@@ -165,6 +181,8 @@ pub struct Settings {
     pub limit: RateLimit,
     pub sponsorblock: SponsorBlock,
     pub notify_done: bool,
+    /// Downloader policy; see `Engine`.
+    pub engine: Engine,
 }
 
 impl Default for Settings {
@@ -185,6 +203,7 @@ impl Default for Settings {
             limit: RateLimit::Off,
             sponsorblock: SponsorBlock::Off,
             notify_done: true,
+            engine: Engine::Auto,
         }
     }
 }

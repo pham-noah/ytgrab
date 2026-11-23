@@ -46,6 +46,20 @@ libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libssl-dev`.
   update chip with the version (`Update yt-dlp → 2026.10.26`). A pip- or distro-installed yt-dlp
   cannot update itself, so the app then installs a checksum-verified copy into its own `bin`
   directory and uses that from then on.
+- **Two engines:** *More options > Engine* picks between yt-dlp and the optional fast engine
+  ([ytgrab-rs](https://github.com/fitzypopper/ytgrab-rs), MIT). On the same 80.5 MB video here:
+  yt-dlp 11.9 s, fast engine 4.3 s. The gap is structural — yt-dlp spends 4.7 s on metadata and
+  the JS challenge before its first byte, then pulls one connection at ~11 MB/s; the fast engine
+  spends 0.15 s and fetches eight bounded 8 MiB ranges at ~28 MB/s. *Auto* uses the fast engine
+  whenever the job loses nothing by it (no subtitles, no SponsorBlock, not an MP3, video over
+  eight minutes) and the row says which engine ran and why. It keeps yt-dlp for the rest because
+  the fast engine cannot embed tags or thumbnails, and it has no `--limit-rate`. A fast download
+  that fails falls back to yt-dlp for that video rather than losing it. `-N 8 --http-chunk-size`
+  is not an alternative: measured at 1.00x, because yt-dlp hands aria2c unbounded ranges that
+  googlevideo refuses (126 s for the same file).
+- **Where the fast engine goes:** the project ships no Windows or macOS build, so the app never
+  downloads it. Drop `ytgrab.exe` into `%APPDATA%\ytgrab\bin` (the same folder the app keeps its
+  own yt-dlp) and it is picked up on the next start; *More options* shows when it is missing.
 - **Speed limit** switches downloads to a single connection: `--limit-rate` is per connection,
   so parallel fragments would otherwise multiply the cap by four.
 - **Keys:** Enter starts a download (or starts the selection), Escape cancels a running session

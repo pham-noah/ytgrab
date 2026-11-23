@@ -1,4 +1,5 @@
 mod engine;
+mod grab;
 mod history;
 mod logfile;
 mod notify;
@@ -22,7 +23,7 @@ use gpui::{
 };
 
 use engine::{Cfg, Control, Envelope, Entry, Item, Job, Msg, Status};
-use settings::{Browser, Format, Quality, RateLimit, Settings, SponsorBlock, SubLang};
+use settings::{Browser, Engine, Format, Quality, RateLimit, Settings, SponsorBlock, SubLang};
 use textinput::{InputEvent, TextInput};
 use tools::{Found, Tool};
 
@@ -260,6 +261,8 @@ impl Downloader {
             limit: st.limit,
             sponsorblock: st.sponsorblock,
             tools: self.tools.clone(),
+            engine: st.engine,
+            grab: self.tools.grab.clone(),
         }
     }
 
@@ -274,6 +277,7 @@ impl Downloader {
                 playlist: it.playlist.clone(),
                 pos: it.pos,
                 pad: it.pad,
+                secs: util::duration_secs(&it.duration),
                 force: false,
             })
             .collect()
@@ -601,6 +605,7 @@ impl Downloader {
             playlist: it.playlist.clone(),
             pos: it.pos,
             pad: it.pad,
+            secs: util::duration_secs(&it.duration),
             force: false,
         })
     }
@@ -691,6 +696,11 @@ impl Downloader {
                     history::append(&e);
                     self.history.insert(0, e);
                     self.history.truncate(history::SHOW);
+                }
+            }
+            Msg::Note(idx, note) => {
+                if let Some(it) = self.items.get_mut(idx) {
+                    it.note = note;
                 }
             }
             Msg::Progress { idx, p, speed, eta } => {
@@ -1236,6 +1246,8 @@ impl Downloader {
         let on_off = [(true, "On"), (false, "Off")];
 
         let format = self.opt(cx, "fmt", &Format::ALL, st.format, |s, v| s.format = v);
+        let engine = self.opt(cx, "eng", &Engine::ALL, st.engine, |s, v| s.engine = v);
+        let grab_missing = self.tools.grab.is_none();
         let quality = self.opt(cx, "q", &Quality::ALL, st.quality, |s, v| s.quality = v);
         let parallel = self.opt(
             cx,
@@ -1252,6 +1264,15 @@ impl Downloader {
             .gap_x_5()
             .gap_y_2()
             .child(group("Format", format))
+            .child(group("Engine", engine))
+            .when(grab_missing, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(OVERLAY))
+                        .child("Fast engine not found — put ytgrab in %APPDATA%\\ytgrab\\bin"),
+                )
+            })
             .when(st.format != Format::Mp3, |d| d.child(group("Quality", quality)))
             .child(group("Parallel", parallel))
             .child(
@@ -1532,7 +1553,12 @@ impl Downloader {
         };
 
         // playlist name under the title helps when several links were pasted
-        let subtitle = it.playlist.clone().unwrap_or_default();
+        // Under the title: the playlist it came from, and which engine is fetching it.
+        let subtitle = [it.playlist.clone().unwrap_or_default(), it.note.clone()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
 
         div()
             .id(("row", ix))

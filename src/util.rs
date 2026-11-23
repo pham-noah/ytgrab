@@ -88,6 +88,14 @@ pub fn next_word(s: &str, offset: usize) -> usize {
     end
 }
 
+/// Seconds behind a `1:02:03` / `3:33` duration string, for decisions that hinge on length.
+pub fn duration_secs(text: &str) -> u32 {
+    text.trim()
+        .split(':')
+        .filter_map(|p| p.trim().parse::<u32>().ok())
+        .fold(0u32, |acc, part| acc.saturating_mul(60).saturating_add(part))
+}
+
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
