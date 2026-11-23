@@ -96,6 +96,22 @@ pub fn duration_secs(text: &str) -> u32 {
         .fold(0u32, |acc, part| acc.saturating_mul(60).saturating_add(part))
 }
 
+/// Ease `current` toward `target`, `dt` seconds at a time, with time constant `tau` seconds:
+/// ~63% of the remaining gap closes per `tau`, ~95% per `3 * tau`. Frame-rate independent, so
+/// a 144 Hz window animates in the same wall-clock time as a 60 Hz one. Lands exactly on the
+/// target once it is within a thousandth, which is what lets the caller stop asking for frames.
+pub fn smooth(current: f32, target: f32, tau: f32, dt: f32) -> f32 {
+    if tau <= 0.0 {
+        return target;
+    }
+    let next = current + (target - current) * (1.0 - (-dt / tau).exp());
+    if (target - next).abs() < 0.001 {
+        target
+    } else {
+        next
+    }
+}
+
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -224,6 +240,29 @@ mod tests {
         assert_eq!(next_word(s, 7), 11);
         assert_eq!(next_word(s, s.len()), s.len());
         assert_eq!(prev_word("héllo wörld", "héllo wörld".len()), "héllo ".len());
+    }
+
+    #[test]
+    fn smooth_converges_and_never_overshoots() {
+        // Chases without overshooting, and gets closer every step.
+        let mut v = 0.0f32;
+        for _ in 0..10 {
+            let next = smooth(v, 1.0, 0.12, 1.0 / 60.0);
+            assert!(next >= v && next <= 1.0);
+            v = next;
+        }
+        assert!(v > 0.5, "after 10 frames at 60 Hz we should be well along, got {v}");
+        // Enough frames park exactly on the target.
+        for _ in 0..600 {
+            v = smooth(v, 1.0, 0.12, 1.0 / 60.0);
+        }
+        assert_eq!(v, 1.0);
+        // Frame-rate independence: 60 tiny steps and 240 tiny steps cover the same distance.
+        let slow = (0..60).fold(0.0f32, |v, _| smooth(v, 1.0, 0.12, 1.0 / 60.0));
+        let fast = (0..240).fold(0.0f32, |v, _| smooth(v, 1.0, 0.12, 1.0 / 240.0));
+        assert!((slow - fast).abs() < 0.001, "{slow} vs {fast}");
+        // tau 0 means "no animation".
+        assert_eq!(smooth(0.0, 1.0, 0.0, 0.016), 1.0);
     }
 
     #[test]

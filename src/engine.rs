@@ -40,7 +40,11 @@ pub struct Item {
     pub title: String,
     pub duration: String,
     pub status: Status,
+    /// The real fraction yt-dlp has finished.
     pub progress: f32,
+    /// The fraction actually drawn: `progress` eased toward once per frame. Lives on the item
+    /// so no separate per-row animation state has to survive list recycling.
+    pub shown: f32,
     pub speed: String,
     pub eta: String,
     pub selected: bool,
@@ -466,6 +470,7 @@ fn fetch_items(url: &str, cfg: &Cfg, ctl: &Control) -> Result<(Option<String>, V
                 duration,
                 status: Status::Queued,
                 progress: 0.0,
+                shown: 0.0,
                 speed: String::new(),
                 eta: String::new(),
                 selected: true,
@@ -1273,6 +1278,7 @@ mod tests {
             duration: String::new(),
             status: Status::Queued,
             progress: 0.0,
+            shown: 0.0,
             speed: String::new(),
             eta: String::new(),
             selected: true,

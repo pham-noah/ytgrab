@@ -1,3 +1,4 @@
+mod anim;
 mod engine;
 mod grab;
 mod history;
@@ -13,7 +14,7 @@ use std::fs;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     div, img, prelude::*, px, relative, rgb, rgba, size, uniform_list, AnyElement, App,
@@ -129,6 +130,14 @@ struct Downloader {
     /// Newer yt-dlp version found by the launch-time check, shown on the update chip.
     outdated: Option<String>,
     thumbs: thumbs::Pool,
+
+    /// When the last frame's smoothing step ran; the step is capped at `anim::MAX_DT`.
+    last_frame: Instant,
+    /// Eased copy of `stats.overall`, drawn by the summary bar.
+    overall_shown: f32,
+    /// Hover amount on the main button (0..1), and where it is heading.
+    primary_hover: f32,
+    primary_hover_target: f32,
 }
 
 impl Downloader {
@@ -164,6 +173,10 @@ impl Downloader {
             window_active: true,
             gen: 0,
             thumbs: thumbs::Pool::new(),
+            last_frame: Instant::now(),
+            overall_shown: 0.0,
+            primary_hover: 0.0,
+            primary_hover_target: 0.0,
         }
     }
 
@@ -247,6 +260,44 @@ impl Downloader {
         }
         s.overall = if s.total > 0 { sum / s.total as f32 } else { 0.0 };
         self.stats = s;
+    }
+
+    /// Advance every state-based animation by one frame and, if anything is still moving,
+    /// ask for the next frame. Called at the top of `render`, before any widget reads
+    /// `shown` / `overall_shown` / `primary_hover`.
+    ///
+    /// The time-based effects (fades, pulses, the sweeping bar) run inside the element tree and
+    /// drive themselves; only values that *chase a moving target* need this step.
+    fn step_animations(&mut self, window: &mut Window) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(anim::MAX_DT);
+        self.last_frame = now;
+        let on = self.settings.animations;
+        let mut moving = false;
+
+        for it in &mut self.items {
+            let target = bar_target(it);
+            it.shown = if on {
+                util::smooth(it.shown, target, anim::BAR_TAU, dt)
+            } else {
+                target
+            };
+            moving |= (it.shown - target).abs() > 0.001;
+        }
+
+        let target = self.stats.overall;
+        self.overall_shown =
+            if on { util::smooth(self.overall_shown, target, anim::BAR_TAU, dt) } else { target };
+        moving |= (self.overall_shown - target).abs() > 0.001;
+
+        let target = self.primary_hover_target;
+        self.primary_hover =
+            if on { util::smooth(self.primary_hover, target, anim::HOVER_TAU, dt) } else { target };
+        moving |= (self.primary_hover - target).abs() > 0.001;
+
+        if moving {
+            window.request_animation_frame();
+        }
     }
 
     fn cfg(&self) -> Cfg {
@@ -919,6 +970,16 @@ fn checkbox(on: bool) -> Div {
         .child(if on { "✓" } else { "" })
 }
 
+/// The fraction a row's bar is heading for; `Item::shown` eases toward this. Kept next to the
+/// row that draws it so the two can never disagree about what "done" and "failed" mean.
+fn bar_target(it: &Item) -> f32 {
+    match it.status {
+        Status::Done | Status::Skipped | Status::Failed(_) => 1.0,
+        Status::Active | Status::Merging => it.progress.clamp(0.0, 1.0),
+        _ => 0.0,
+    }
+}
+
 fn progress_bar(frac: f32, color: u32, height: f32) -> Div {
     div()
         .h(px(height))
@@ -950,6 +1011,8 @@ fn diagnostics(found: &Found, settings: &Settings) -> String {
 }
 
 fn primary_button(id: &'static str, label: String, color: u32) -> Stateful<Div> {
+    // No `.hover()` here: the dim is animated from `primary_hover` by the caller, and a static
+    // hover style would fight it (two opacity sources, one frame apart).
     div()
         .id(id)
         .px_4()
@@ -959,7 +1022,6 @@ fn primary_button(id: &'static str, label: String, color: u32) -> Stateful<Div> 
         .text_color(rgb(CRUST))
         .bg(rgb(color))
         .cursor_pointer()
-        .hover(|s| s.opacity(0.9))
         .child(label)
 }
 
@@ -1246,13 +1308,20 @@ impl Downloader {
                         .child("Paste"),
                 )
             })
-            .child(primary_button("primary", label, color).on_click(cx.listener(
-                |this, _, _, cx| match this.phase {
-                    Phase::Idle => this.start(cx),
-                    Phase::Review => this.begin_download(cx),
-                    Phase::Fetching | Phase::Running => this.cancel(cx),
-                },
-            )))
+            .child(
+                primary_button("primary", label, color)
+                    .opacity(1.0 - anim::HOVER_DIM * self.primary_hover)
+                    .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                        this.primary_hover_target = if *hovered { 1.0 } else { 0.0 };
+                        // The smoothing step in `render` does the travel; this starts the frames.
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| match this.phase {
+                        Phase::Idle => this.start(cx),
+                        Phase::Review => this.begin_download(cx),
+                        Phase::Fetching | Phase::Running => this.cancel(cx),
+                    })),
+            )
     }
 
     fn options_card(&self, cx: &mut Context<Self>) -> Div {
@@ -1353,6 +1422,7 @@ impl Downloader {
                 |s, v| s.watch_clipboard = v,
             );
             let notify = self.opt(cx, "note", &on_off, st.notify_done, |s, v| s.notify_done = v);
+            let motion = self.opt(cx, "anim", &on_off, st.animations, |s, v| s.animations = v);
             div()
                 .flex()
                 .flex_wrap()
@@ -1379,6 +1449,7 @@ impl Downloader {
                 .child(group("Playlists", review))
                 .child(group("Clipboard", clip))
                 .child(group("Notify when done", notify))
+                .child(group("Animations", motion))
                 .child(
                     div()
                         .flex()
@@ -1490,10 +1561,10 @@ impl Downloader {
                             }),
                     ),
             )
-            .child(progress_bar(stats.overall, if finished { GREEN } else { MAUVE }, 8.0))
+            .child(progress_bar(self.overall_shown, if finished { GREEN } else { MAUVE }, 8.0))
     }
 
-    fn row(&self, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let it = &self.items[ix];
         let review = self.phase == Phase::Review;
         let dim = !it.selected && !review;
@@ -1507,11 +1578,12 @@ impl Downloader {
             Status::Failed(_) => ("✕", RED),
             Status::Cancelled => ("–", OVERLAY),
         };
-        let (bar_col, frac) = match &it.status {
-            Status::Done | Status::Skipped => (GREEN, 1.0),
-            Status::Failed(_) => (RED, 1.0),
-            Status::Active | Status::Merging => (MAUVE, it.progress),
-            _ => (SURFACE1, 0.0),
+        // The bar draws the eased value; `bar_col` still follows the real status.
+        let bar_col = match &it.status {
+            Status::Done | Status::Skipped => GREEN,
+            Status::Failed(_) => RED,
+            Status::Active | Status::Merging => MAUVE,
+            _ => SURFACE1,
         };
         let meta = if dim {
             "Not selected".to_string()
@@ -1574,7 +1646,7 @@ impl Downloader {
             .collect::<Vec<_>>()
             .join(" · ");
 
-        div()
+        let row = div()
             .id(("row", ix))
             .h(px(60.))
             .w_full()
@@ -1600,7 +1672,7 @@ impl Downloader {
                     .flex_col()
                     .gap_1()
                     .child(div().truncate().text_sm().child(it.title.clone()))
-                    .child(progress_bar(frac, bar_col, 3.0))
+                    .child(progress_bar(it.shown, bar_col, 3.0))
                     .when(!subtitle.is_empty(), |d| {
                         d.child(div().truncate().text_xs().text_color(rgb(OVERLAY)).child(subtitle))
                     }),
@@ -1627,26 +1699,43 @@ impl Downloader {
                 d.child(chip(("rm", ix), "✕", false).on_click(cx.listener(
                     move |this, _, _, cx| this.remove_item(ix, cx),
                 )))
-            })
+            });
+
+        anim::fade(row, ("row-in", ix), self.settings.animations, 1.0, anim::SLIDE_PX)
     }
 
     fn queue_view(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.items.is_empty() {
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .text_color(rgb(OVERLAY))
-                .child(div().text_lg().child(if self.phase == Phase::Fetching {
-                    "Fetching video info…"
-                } else {
-                    "Queue is empty"
-                }))
-                .child(div().text_sm().child("Paste several links at once to queue them together."))
-                .into_any_element();
+            let fetching = self.phase == Phase::Fetching;
+            let on = self.settings.animations;
+            let headline: AnyElement = if fetching {
+                anim::pulse(div().text_lg().child("Fetching video info…"), "fetch-pulse", on)
+            } else {
+                div().text_lg().child("Queue is empty").into_any_element()
+            };
+            return anim::fade(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .text_color(rgb(OVERLAY))
+                    .child(headline)
+                    .when(fetching, |d| {
+                        d.child(div().w(px(220.)).child(anim::indeterminate_bar(on, MAUVE)))
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .child("Paste several links at once to queue them together."),
+                    ),
+                "empty-in",
+                on,
+                1.0,
+                anim::SLIDE_PX,
+            );
         }
         uniform_list(
             "queue",
@@ -1773,9 +1862,11 @@ impl Downloader {
 
 impl Render for Downloader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.step_animations(window);
         self.window_active = window.is_window_active();
         let editable = self.phase == Phase::Idle;
         self.input.update(cx, |input, _| input.enabled = editable);
+        let on = self.settings.animations;
 
         let mut root = div()
             .id("root")
@@ -1800,19 +1891,45 @@ impl Render for Downloader {
             .child(self.header(cx));
 
         if self.needs_setup() {
-            return root.child(self.setup_card(cx));
+            return root.child(anim::fade(
+                self.setup_card(cx),
+                "setup-in",
+                on,
+                1.0,
+                anim::SLIDE_PX,
+            ));
         }
 
         if self.tab == Tab::History {
-            return root.child(self.history_view(cx));
+            return root.child(anim::fade(
+                self.history_view(cx),
+                "history-in",
+                on,
+                1.0,
+                anim::SLIDE_PX,
+            ));
         }
 
         if let Some(urls) = self.clip_offer.clone() {
-            root = root.child(self.clip_banner(&urls, cx));
+            root = root.child(anim::fade(
+                self.clip_banner(&urls, cx),
+                "banner-in",
+                on,
+                1.0,
+                anim::SLIDE_PX,
+            ));
         }
-        root = root.child(self.input_card(window, cx)).child(self.options_card(cx));
+        root = root
+            .child(self.input_card(window, cx))
+            .child(anim::fade(self.options_card(cx), "options-in", on, 1.0, anim::SLIDE_PX));
         if !self.items.is_empty() {
-            root = root.child(self.summary_card(cx));
+            root = root.child(anim::fade(
+                self.summary_card(cx),
+                "summary-in",
+                on,
+                1.0,
+                anim::SLIDE_PX,
+            ));
         }
 
         root.child(
@@ -1892,4 +2009,45 @@ fn main() {
         .unwrap();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The row bar eases toward `bar_target`, so this mapping *is* what the bar shows. A failed
+    /// or finished row must be full even though the engine leaves `progress` at 0.0 on a failure.
+    #[test]
+    fn bars_head_for_the_status_they_report() {
+        let mut it = Item {
+            id: "x".into(),
+            title: "x".into(),
+            duration: String::new(),
+            status: Status::Queued,
+            progress: 0.0,
+            shown: 0.0,
+            speed: String::new(),
+            eta: String::new(),
+            selected: true,
+            thumb: None,
+            playlist: None,
+            pos: 1,
+            pad: 1,
+            note: String::new(),
+        };
+        assert_eq!(bar_target(&it), 0.0);
+        it.status = Status::Active;
+        it.progress = 0.42;
+        assert_eq!(bar_target(&it), 0.42);
+        it.status = Status::Merging;
+        it.progress = 0.99;
+        assert_eq!(bar_target(&it), 0.99);
+        for done in [Status::Done, Status::Skipped, Status::Failed("403".into())] {
+            it.status = done;
+            it.progress = 0.0;
+            assert_eq!(bar_target(&it), 1.0);
+        }
+        it.status = Status::Cancelled;
+        assert_eq!(bar_target(&it), 0.0);
+    }
 }

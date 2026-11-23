@@ -183,6 +183,9 @@ pub struct Settings {
     pub notify_done: bool,
     /// Downloader policy; see `Engine`.
     pub engine: Engine,
+    /// Motion on/off — the reduced-motion switch. Off draws every animated element in its
+    /// end state and stops the per-frame smoothing entirely.
+    pub animations: bool,
 }
 
 impl Default for Settings {
@@ -204,6 +207,7 @@ impl Default for Settings {
             sponsorblock: SponsorBlock::Off,
             notify_done: true,
             engine: Engine::Auto,
+            animations: true,
         }
     }
 }
