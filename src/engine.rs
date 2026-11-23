@@ -810,15 +810,44 @@ fn sweep_partials() -> usize {
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let stale = name.ends_with(".part")
-            || name.contains(".part-Frag")
-            || name.ends_with(".ytdl")
-            || name.contains(".temp.");
-        if stale && std::fs::remove_file(entry.path()).is_ok() {
+        if is_partial(&name) && std::fs::remove_file(entry.path()).is_ok() {
             removed += 1;
+            continue;
+        }
+        // `-P temp:` mirrors the output folder inside the temp folder and leaves it behind
+        // once the file is moved; an empty directory there is nobody's.
+        if entry.path().is_dir() {
+            let _ = empty_tree(&entry.path());
         }
     }
     removed
+}
+
+/// Names yt-dlp gives a file it has not finished: `x.mp4.part`, `x.mp4.part-Frag12`,
+/// `x.mp4.ytdl`, and the `.temp.mp4` it writes while muxing.
+fn is_partial(name: &str) -> bool {
+    name.ends_with(".part")
+        || name.contains(".part-Frag")
+        || name.ends_with(".ytdl")
+        || name.contains(".temp.")
+}
+
+/// Remove a directory tree if it holds no files, bottom up. Returns whether it went.
+fn empty_tree(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if !empty_tree(&path) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    std::fs::remove_dir(dir).is_ok()
 }
 
 /// YouTube answers 403 when it does not trust the client — too many ranges at once, or a
@@ -1534,6 +1563,33 @@ mod tests {
     }
 
     #[test]
+    fn the_sweep_knows_what_is_half_written() {
+        assert!(is_partial("Title.f616.mp4.part"));
+        assert!(is_partial("Title.mp4.part-Frag12"));
+        assert!(is_partial("Title.mp4.ytdl"));
+        assert!(is_partial("Title.temp.mp4"));
+        assert!(!is_partial("Title.mp4"));
+        assert!(!is_partial("Title.party.mp4"));
+    }
+
+    #[test]
+    fn an_empty_mirror_folder_goes_but_a_folder_holding_a_file_stays() {
+        let dir = std::env::temp_dir().join("ytgrab-sweep-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Playlist")).unwrap();
+
+        assert!(empty_tree(&dir), "nothing inside means the tree goes");
+        assert!(!dir.exists());
+
+        std::fs::create_dir_all(dir.join("Playlist")).unwrap();
+        let kept = dir.join("Playlist").join("finished.mp4");
+        std::fs::write(&kept, b"whole").unwrap();
+        assert!(!empty_tree(&dir), "a tree with a file must not go");
+        assert!(kept.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tagging_writes_the_title_and_attaches_the_cover() {
         let ffmpeg = match crate::tools::detect().ffmpeg {
             Some(p) => p,
@@ -1582,6 +1638,12 @@ mod tests {
         let mut cfg = cfg_for_tests();
         cfg.archive = Some(std::path::PathBuf::from("seen.txt"));
         let dir = std::path::PathBuf::from("C:/out");
+        let args = download_args(&entry_at(1, None, false), &cfg, &dir.join("v.mp4"));
+        let temp = args.windows(2).find(|w| w[0] == "-P").map(|w| w[1].clone());
+        assert!(
+            temp.as_deref().is_some_and(|t| t.starts_with("temp:")),
+            "fragments must be redirected to the cache: {args:?}"
+        );
         let plain = download_args(&entry_at(1, None, false), &cfg, &dir.join("v.mp4"));
         assert!(plain.iter().any(|a| a == "--download-archive"), "{plain:?}");
         let retry = download_args(&entry_at(1, None, true), &cfg, &dir.join("v.mp4"));
