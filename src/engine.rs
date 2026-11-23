@@ -60,6 +60,8 @@ pub struct Item {
 pub struct Entry {
     pub idx: usize,
     pub id: String,
+    /// Shown as the file's title tag when the fast engine tags its own output.
+    pub title: String,
     pub playlist: Option<String>,
     pub pos: usize,
     /// Zero-padding for `pos`, so a 120-video playlist sorts 001…120 instead of 1, 10, 100.
@@ -406,6 +408,12 @@ pub fn run_session(job: Job, cfg: Cfg, ctl: Arc<Control>, session: u64, tx: Send
                     s.spawn(|| worker(&queue, &cfg, &ctl, &out));
                 }
             });
+            // Every worker has stopped, so anything still half-written in the fragment folder
+            // belongs to nothing and can go.
+            let swept = sweep_partials();
+            if swept > 0 {
+                logfile::line(&format!("session {session}: removed {swept} partial file(s)"));
+            }
             logfile::line(&format!("session {session}: download session finished"));
             out.send(Msg::Finished);
         }
@@ -578,6 +586,12 @@ fn option_args(cmd: &mut Command, cfg: &Cfg) {
         cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0"]);
     }
     // `--limit-rate` is per connection, so parallel fragments would multiply the cap.
+    // Fragment and .part files belong in a folder of our own: a failed download used to leave
+    // `Title.f616.mp4` sitting next to the finished videos, with no way to tell whose it was.
+    // One stable folder (not one per session) keeps yt-dlp's resume working across restarts.
+    if let Some(dir) = crate::engine::partials_dir(true) {
+        cmd.arg("-P").arg(format!("temp:{}", dir.display()));
+    }
     cmd.args(["-N", fragments(cfg.limit)]);
     if let Some(rate) = cfg.limit.arg() {
         cmd.args(["--limit-rate", rate]);
@@ -775,6 +789,38 @@ fn download_args(entry: &Entry, cfg: &Cfg, template: &std::path::Path) -> Vec<St
         .collect()
 }
 
+/// Where yt-dlp keeps fragments and partial files. Created on demand.
+pub fn partials_dir(create: bool) -> Option<PathBuf> {
+    let dir = crate::tools::cache_dir().join("partials");
+    if create && std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    Some(dir)
+}
+
+/// Delete half-written files left in the fragment folder. Only called once every job in the
+/// session has stopped, so a live download can never lose its own fragments.
+fn sweep_partials() -> usize {
+    let Some(dir) = partials_dir(false) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stale = name.ends_with(".part")
+            || name.contains(".part-Frag")
+            || name.ends_with(".ytdl")
+            || name.contains(".temp.");
+        if stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// YouTube answers 403 when it does not trust the client — too many ranges at once, or a
 /// request it reads as a bot. Both are worth a second try, and cookies usually settle it, so
 /// say so instead of leaving a bare "HTTP Error 403: Forbidden" in the row.
@@ -812,6 +858,11 @@ fn fast_engine<'a>(cfg: &'a Cfg, entry: &Entry) -> Result<&'a PathBuf, &'static 
     }
     if !matches!(cfg.limit, RateLimit::Off) {
         return Err("the speed limit");
+    }
+    if cfg.cookies == crate::settings::Browser::Firefox {
+        // The fast engine reads cookies straight from a Chromium profile; its Firefox path
+        // looks in a directory that does not exist on Windows, so it would fail on every video.
+        return Err("cookies from Firefox");
     }
     if cfg.engine == Engine::Auto {
         // Below this the engine's advantage is smaller than its own overhead, measured on a
@@ -935,11 +986,7 @@ fn download_grab(
                     .filter(|total| *total > bytes)
                     .map(|total| format!("{:.0}s", (total - bytes) as f32 / rate.max(1.0)))
                     .unwrap_or_default();
-                let speed = if cfg.embed_meta {
-                    format!("fast, no tags · {} · {}", human_bytes(bytes), human_rate(rate))
-                } else {
-                    format!("{} · {}", human_bytes(bytes), human_rate(rate))
-                };
+                let speed = format!("{} · {}", human_bytes(bytes), human_rate(rate));
                 out.send(Msg::Progress { idx, p, speed, eta });
             }
             std::thread::sleep(Duration::from_millis(120));
@@ -971,6 +1018,31 @@ fn download_grab(
     let _ = std::fs::remove_dir_all(&temp);
     match placed {
         Ok(path) => {
+            let tagged = if cfg.embed_meta {
+                let thumb = crate::thumbs::path(&entry.id)
+                    .filter(|p| p.is_file())
+                    .or_else(|| crate::thumbs::fetch(&entry.id));
+                let done = match cfg.tools.ffmpeg.as_ref() {
+                    Some(ff) => embed_tags(&path, &entry.title, thumb.as_deref(), ff),
+                    None => Err("ffmpeg not found".to_string()),
+                };
+                match done {
+                    Ok(()) => {
+                        logfile::line(&format!("{id}: tags and artwork written"));
+                        true
+                    }
+                    Err(e) => {
+                        logfile::line(&format!("{id}: tags skipped ({e})"));
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            out.send(Msg::Note(
+                idx,
+                if tagged { "fast engine · tagged" } else { "fast engine" }.into(),
+            ));
             logfile::line(&format!(
                 "{id}: fast engine wrote {} in {:.1}s",
                 path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -982,6 +1054,40 @@ fn download_grab(
         Err(_) if cfg.archive.is_some() => Ok(Outcome::Skipped),
         Err(e) => Err(format!("fast engine: {e}")),
     }
+}
+
+/// The fast engine writes no tags and cannot attach artwork. Do it afterwards with a stream
+/// copy, which is what yt-dlp's `--embed-metadata --embed-thumbnail` amounts to: same title,
+/// same cover, no re-encode. A failure here is not worth failing the video over.
+fn embed_tags(
+    path: &std::path::Path,
+    title: &str,
+    thumb: Option<&std::path::Path>,
+    ffmpeg: &std::path::Path,
+) -> Result<(), String> {
+    let tmp = path.with_extension("tagged.mp4");
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-y", "-loglevel", "error", "-i"]).arg(path);
+    if let Some(thumb) = thumb {
+        cmd.arg("-i").arg(thumb);
+    }
+    cmd.args(["-map", "0"]);
+    if thumb.is_some() {
+        // The cover becomes video stream 1, flagged as artwork; the video itself is stream 0.
+        cmd.args(["-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic"]);
+    } else {
+        cmd.args(["-c", "copy"]);
+    }
+    cmd.arg("-metadata").arg(format!("title={title}"));
+    cmd.arg(&tmp);
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if !out.status.success() || !tmp.is_file() {
+        let _ = std::fs::remove_file(&tmp);
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err.lines().last().unwrap_or("ffmpeg failed").to_string());
+    }
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn download_one(entry: &Entry, cfg: &Cfg, ctl: &Control, out: &Chan) -> Result<Outcome, String> {
@@ -1249,6 +1355,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "network: drives the real fast engine, then reads the tags back with ffmpeg"]
+    fn a_fast_session_tags_its_file_like_yt_dlp_would() {
+        let grab = tools::bin_dir().join(if cfg!(windows) { "ytgrab.exe" } else { "ytgrab" });
+        assert!(grab.is_file(), "install the fast engine first: {}", grab.display());
+        let dir = std::env::temp_dir().join("ytgrab-tag-session-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = cfg_for_tests();
+        cfg.dir = dir.clone();
+        cfg.engine = crate::settings::Engine::Fast;
+        cfg.grab = Some(grab);
+        cfg.parallel = 1;
+        cfg.embed_meta = true;
+        // cfg_for_tests() leaves the tool paths empty; the tag step needs the real ffmpeg.
+        cfg.tools = crate::tools::detect();
+        let ffmpeg = match cfg.tools.ffmpeg.clone() {
+            Some(p) => p,
+            None => panic!("ffmpeg is required for this test"),
+        };
+        let entry = Entry {
+            id: "dQw4w9WgXcQ".into(),
+            secs: 212,
+            title: "Tag Test".into(),
+            ..entry_at(1, None, false)
+        };
+        let (tx, rx) = async_channel::unbounded();
+        let ctl = Arc::new(Control::default());
+        let worker = std::thread::spawn(move || run_session(Job::Download(vec![entry]), cfg, ctl, 1, tx));
+        let mut done = None;
+        while let Ok(env) = rx.recv_blocking() {
+            if let Msg::Status(_, ref status) = env.msg {
+                if matches!(status, Status::Done | Status::Failed(_)) {
+                    done = Some(format!("{status:?}"));
+                    break;
+                }
+            }
+        }
+        let _ = worker.join();
+        assert!(done.as_deref() == Some("Done"), "session ended as {done:?}");
+
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "mp4"))
+            .expect("the session wrote an mp4");
+        let out = Command::new(&ffmpeg)
+            .args(["-loglevel", "error", "-i"])
+            .arg(&file)
+            .args(["-f", "ffmetadata", "-"])
+            .output()
+            .expect("ffmpeg");
+        let meta = String::from_utf8_lossy(&out.stdout);
+        println!("file {} metadata:
+{meta}", file.display());
+        assert!(meta.contains("title=Tag Test"), "no title tag: {meta}");
+        let probe = Command::new(&ffmpeg).arg("-i").arg(&file).output().expect("ffmpeg");
+        let info = String::from_utf8_lossy(&probe.stderr);
+        assert!(info.contains("attached pic"), "no cover art: {info}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore = "network: drives the real fast engine"]
     fn the_fast_engine_writes_the_file_where_the_app_expects_it() {
         let grab = tools::bin_dir().join(if cfg!(windows) { "ytgrab.exe" } else { "ytgrab" });
@@ -1356,12 +1524,57 @@ mod tests {
         Entry {
             idx: pos,
             id: format!("id{pos:011}"),
+            title: format!("Title {pos}"),
             playlist: playlist.map(str::to_string),
             pos,
             pad: 2,
             secs: 1000,
             force,
         }
+    }
+
+    #[test]
+    fn tagging_writes_the_title_and_attaches_the_cover() {
+        let ffmpeg = match crate::tools::detect().ffmpeg {
+            Some(p) => p,
+            None => return,
+        };
+        let dir = std::env::temp_dir().join("ytgrab-tags-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("in.mp4");
+        let cover = dir.join("cover.jpg");
+        let made = std::process::Command::new(&ffmpeg)
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+            .args(["-pix_fmt", "yuv420p", "-shortest"])
+            .arg(&video)
+            .status()
+            .expect("ffmpeg");
+        assert!(made.success());
+        let shot = std::process::Command::new(&ffmpeg)
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=teal:s=160x120", "-frames:v", "1"])
+            .arg(&cover)
+            .status()
+            .expect("ffmpeg");
+        assert!(shot.success());
+
+        embed_tags(&video, "A Title", Some(&cover), &ffmpeg).expect("tagging succeeds");
+
+        // -f ffmetadata reads back what ffprobe would print for the container tags.
+        let out = std::process::Command::new(&ffmpeg)
+            .args(["-loglevel", "error", "-i"])
+            .arg(&video)
+            .args(["-f", "ffmetadata", "-"])
+            .output()
+            .expect("ffmpeg");
+        let meta = String::from_utf8_lossy(&out.stdout);
+        assert!(meta.contains("title=A Title"), "metadata was: {meta}");
+
+        let probe = std::process::Command::new(&ffmpeg).arg("-i").arg(&video).output().expect("ffmpeg");
+        let info = String::from_utf8_lossy(&probe.stderr);
+        assert!(info.contains("attached pic"), "no cover stream: {info}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

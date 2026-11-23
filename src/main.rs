@@ -75,9 +75,12 @@ enum ToolMsg {
     Detected(Found),
     Installing(String, f32),
     Failed(String),
-    Note(String),
     /// A newer yt-dlp release exists; carries its version.
     Outdated(String),
+    /// The update ran; carries yt-dlp's version line. Clears the chip.
+    Updated(String),
+    /// The update failed; carries the reason. The chip stays so it can be tried again.
+    UpdateFailed(String),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -274,6 +277,7 @@ impl Downloader {
             .map(|(idx, it)| Entry {
                 idx,
                 id: it.id.clone(),
+                title: it.title.clone(),
                 playlist: it.playlist.clone(),
                 pos: it.pos,
                 pad: it.pad,
@@ -353,12 +357,15 @@ impl Downloader {
         self.fatal = false;
         let found = self.tools.clone();
         let (tx, rx) = async_channel::unbounded();
-        std::thread::spawn(move || {
-            let msg = match tools::update_ytdlp(&found) {
-                Ok(line) => format!("yt-dlp: {line}"),
-                Err(line) => format!("yt-dlp update failed: {line}"),
-            };
-            let _ = tx.send_blocking(ToolMsg::Note(msg));
+        std::thread::spawn(move || match tools::update_ytdlp(&found) {
+            Ok(line) => {
+                let _ = tx.send_blocking(ToolMsg::Updated(line));
+                // Re-detect so the version the app reports is the one on disk.
+                let _ = tx.send_blocking(ToolMsg::Detected(tools::detect()));
+            }
+            Err(line) => {
+                let _ = tx.send_blocking(ToolMsg::UpdateFailed(line));
+            }
         });
         Self::pump(cx, rx, Self::on_tool_msg);
         cx.notify();
@@ -373,10 +380,16 @@ impl Downloader {
             }
             ToolMsg::Installing(label, p) => self.tools_state = ToolsState::Installing { label, p },
             ToolMsg::Failed(e) => self.tools_state = ToolsState::Failed(e),
-            ToolMsg::Note(s) => self.status = s,
             ToolMsg::Outdated(v) => {
                 logfile::line(&format!("update: yt-dlp {v} available"));
                 self.outdated = Some(v);
+            }
+            ToolMsg::Updated(line) => {
+                logfile::line(&format!("update: yt-dlp updated ({line})"));
+                self.outdated = None;
+            }
+            ToolMsg::UpdateFailed(line) => {
+                logfile::line(&format!("update: failed ({line})"));
             }
         }
     }
@@ -602,6 +615,7 @@ impl Downloader {
         self.items.get(ix).map(|it| Entry {
             idx: ix,
             id: it.id.clone(),
+            title: it.title.clone(),
             playlist: it.playlist.clone(),
             pos: it.pos,
             pad: it.pad,

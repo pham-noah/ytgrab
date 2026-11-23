@@ -23,7 +23,7 @@ const WORKERS: usize = 3;
 const MAX_FILES: usize = 4_000;
 const KEEP: usize = 2_500;
 
-fn path(id: &str) -> Option<PathBuf> {
+pub fn path(id: &str) -> Option<PathBuf> {
     // ids end up in a file name: accept only the characters YouTube ids use
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return None;

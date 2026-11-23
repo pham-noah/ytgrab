@@ -51,12 +51,27 @@ libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libssl-dev`.
   yt-dlp 11.9 s, fast engine 4.3 s. The gap is structural — yt-dlp spends 4.7 s on metadata and
   the JS challenge before its first byte, then pulls one connection at ~11 MB/s; the fast engine
   spends 0.15 s and fetches eight bounded 8 MiB ranges at ~28 MB/s. *Auto* uses the fast engine
-  whenever the job loses nothing by it (no subtitles, no SponsorBlock, not an MP3, video over
-  eight minutes) and the row says which engine ran and why. It keeps yt-dlp for the rest because
-  the fast engine cannot embed tags or thumbnails, and it has no `--limit-rate`. A fast download
-  that fails falls back to yt-dlp for that video rather than losing it. `-N 8 --http-chunk-size`
-  is not an alternative: measured at 1.00x, because yt-dlp hands aria2c unbounded ranges that
-  googlevideo refuses (126 s for the same file).
+  wherever the job would not lose a capability — it has no `--limit-rate`, no subtitles, no
+  SponsorBlock, no audio extraction and no `--merge-output-format`, and it is skipped for short
+  videos where its own retry costs more than the time it saves. The row under each title says
+  which engine ran and why, e.g. `yt-dlp · the speed limit` or `fast engine · tagged`. A fast
+  download that fails falls back to yt-dlp for that video rather than losing it.
+  `-N 8 --http-chunk-size` is not an alternative: measured at 1.00x, because yt-dlp hands aria2c
+  unbounded ranges that googlevideo refuses (126 s for the same file).
+- **Tags, on the fast path too:** the fast engine writes no metadata, so when *Embed metadata* is
+  on the app appends the title and attaches the cached thumbnail itself — `ffmpeg -c copy`, no
+  re-encode, the same result `--embed-metadata --embed-thumbnail` produces. A failure there is
+  logged and the video is kept.
+- **Where `Auto` stays on yt-dlp, measured:** the eight-minute floor is a rule of thumb from two
+  points (4.5 MB: 10.1 s against 6.4 s; 80.5 MB: 4.3 s against 11.9 s), not a fitted curve — when
+  it was re-measured YouTube had started answering the fast engine with "sign in to confirm
+  you're not a bot" for three of four test videos while yt-dlp succeeded on all four with the
+  same cookies, so the curve could not be completed honestly. Cookies from Firefox also keep it
+  on yt-dlp: the fast engine reads Chromium profile stores, and its Firefox lookup finds no
+  profile on Windows, so it would fail on every video.
+- **Parallel downloads are safe, and nearly pointless:** three fast downloads at once (24
+  connections) returned no 403 and no refusals, and moved three 80.9 MB files in 7.5 s against
+  8.5 s one after another — 1.13x, because the link is already saturated at eight ranges.
 - **Where the fast engine goes:** the project ships no Windows or macOS build, so the app never
   downloads it. Drop `ytgrab.exe` into `%APPDATA%\ytgrab\bin` (the same folder the app keeps its
   own yt-dlp) and it is picked up on the next start; *More options* shows when it is missing.
@@ -65,7 +80,8 @@ libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libssl-dev`.
 - **Keys:** Enter starts a download (or starts the selection), Escape cancels a running session
   or leaves the playlist review, Ctrl+H switches tabs, Ctrl+1/Ctrl+2 picks one.
 - **Text field:** mouse selection, double/triple-click, drag-select, word jumps
-  (Ctrl/Alt+arrows), Home/End, Ctrl+Backspace/Ctrl+Delete by word, clipboard, IME composition.
+  (Ctrl/Alt+arrows), Home/End, Ctrl+Backspace/Ctrl+Delete by word, Ctrl+Z/Ctrl+Y undo and redo
+  (a burst of typing undoes as one step), clipboard, IME composition.
 
 ## Files
 
@@ -79,6 +95,7 @@ libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libssl-dev`.
 | `src/textinput.rs` | text input, adapted from GPUI's own `input.rs` example |
 | `src/settings.rs` | settings (`<config dir>/ytgrab/settings.json`) |
 | `src/history.rs` | download history (`<data dir>/ytgrab/history.jsonl`) |
+| `src/grab.rs` | the optional fast engine: format table, private temp folder, byte-watching progress |
 | `src/notify.rs` | desktop notifications |
 | `src/util.rs` | URL splitting, word boundaries, dates (unit tests) |
 | `vendor/xattr` | patched `xattr` 0.2.3: upstream fails on Linux with recent `libc` (`ENOATTR`). Delete once gpui's dependency updates |
@@ -145,3 +162,6 @@ unless it carries an EV certificate.
 - Settings: `<config dir>/ytgrab/settings.json`
 - Tools, download archive, history, log: `<data dir>/ytgrab/`
 - Thumbnail cache: `<cache dir>/ytgrab/thumbs`
+- Partly-downloaded files: `<cache dir>/ytgrab/partials` — fragments live here instead of next to
+  the finished videos, which keeps yt-dlp's resume working across restarts; anything still
+  half-written is deleted when a session ends.
