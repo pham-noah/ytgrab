@@ -162,6 +162,9 @@ unless it carries an EV certificate.
 - Settings: `<config dir>/ytgrab/settings.json`
 - Tools, download archive, history, log: `<data dir>/ytgrab/`
 - Thumbnail cache: `<cache dir>/ytgrab/thumbs`
-- Partly-downloaded files: `<cache dir>/ytgrab/partials` — fragments live here instead of next to
-  the finished videos, which keeps yt-dlp's resume working across restarts; anything still
-  half-written is deleted when a session ends.
+- Partly-downloaded files: `.ytgrab-tmp/` inside the download folder — fragments live in that
+  hidden subfolder instead of beside the finished videos, which keeps yt-dlp's resume working
+  across restarts; anything still half-written, and any empty folder it leaves, is cleared when
+  a session ends. It sits on the download folder's own volume on purpose: yt-dlp merges in its
+  temp folder and then *moves* the result, and a move across volumes is a full second copy of
+  the file.

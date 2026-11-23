@@ -410,7 +410,7 @@ pub fn run_session(job: Job, cfg: Cfg, ctl: Arc<Control>, session: u64, tx: Send
             });
             // Every worker has stopped, so anything still half-written in the fragment folder
             // belongs to nothing and can go.
-            let swept = sweep_partials();
+            let swept = sweep_partials(&cfg.dir);
             if swept > 0 {
                 logfile::line(&format!("session {session}: removed {swept} partial file(s)"));
             }
@@ -586,12 +586,6 @@ fn option_args(cmd: &mut Command, cfg: &Cfg) {
         cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0"]);
     }
     // `--limit-rate` is per connection, so parallel fragments would multiply the cap.
-    // Fragment and .part files belong in a folder of our own: a failed download used to leave
-    // `Title.f616.mp4` sitting next to the finished videos, with no way to tell whose it was.
-    // One stable folder (not one per session) keeps yt-dlp's resume working across restarts.
-    if let Some(dir) = crate::engine::partials_dir(true) {
-        cmd.arg("-P").arg(format!("temp:{}", dir.display()));
-    }
     cmd.args(["-N", fragments(cfg.limit)]);
     if let Some(rate) = cfg.limit.arg() {
         cmd.args(["--limit-rate", rate]);
@@ -661,7 +655,7 @@ fn download_many(batch: &[Entry], cfg: &Cfg, ctl: &Control, out: &Chan) -> Vec<(
     // Note: this template takes bare field names; the "info." prefix belongs to progress only.
     cmd.args(["--progress", "--print", "after_move:AFTER|%(id)s"]).arg("--autonumber-start");
     cmd.arg(first.pos.to_string());
-    cmd.arg("-o").arg(&template);
+    output_args(&mut cmd, cfg, &template);
     option_args(&mut cmd, cfg);
     for e in batch {
         cmd.arg(format!("https://www.youtube.com/watch?v={}", e.id));
@@ -768,6 +762,29 @@ fn download_many(batch: &[Entry], cfg: &Cfg, ctl: &Control, out: &Chan) -> Vec<(
     results
 }
 /// Arguments for a single video, minus the URL itself.
+/// Where the file goes, and where its half-written pieces go.
+///
+/// yt-dlp's `-P temp:` only takes effect when `-o` is relative — with an absolute output path
+/// the fragments are written beside the finished video anyway, which is how `Title.f616.mp4`
+/// ended up in the download folder. So the folder moves into `-P home:` and `-o` keeps just the
+/// name. The temp folder sits inside the download folder on purpose: yt-dlp merges there and
+/// then *moves* the result, and a move across volumes is a second full copy of the file.
+fn output_args(cmd: &mut Command, cfg: &Cfg, template: &std::path::Path) {
+    match template.strip_prefix(&cfg.dir) {
+        Ok(rel) => {
+            cmd.arg("-P").arg(format!("home:{}", cfg.dir.display()));
+            if let Some(tmp) = partials_dir(&cfg.dir, true) {
+                cmd.arg("-P").arg(format!("temp:{}", tmp.display()));
+            }
+            cmd.arg("-o").arg(rel);
+        }
+        // A path outside the download folder cannot be expressed as one of yt-dlp's paths.
+        Err(_) => {
+            cmd.arg("-o").arg(template);
+        }
+    }
+}
+
 fn download_args(entry: &Entry, cfg: &Cfg, template: &std::path::Path) -> Vec<String> {
     let mut cmd = Command::new("yt-dlp");
     cmd.args(["--newline", "--progress-template"]);
@@ -775,7 +792,7 @@ fn download_args(entry: &Entry, cfg: &Cfg, template: &std::path::Path) -> Vec<St
         "download:PROG|%(info.id)s|%(info.format_id)s|",
         "%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
     ));
-    cmd.arg("-o").arg(template);
+    output_args(&mut cmd, cfg, template);
     option_args(&mut cmd, cfg);
     if let Some(archive) = &cfg.archive {
         // A retry is an explicit "do it again", so it ignores the skip-list even when it is on:
@@ -789,9 +806,11 @@ fn download_args(entry: &Entry, cfg: &Cfg, template: &std::path::Path) -> Vec<St
         .collect()
 }
 
-/// Where yt-dlp keeps fragments and partial files. Created on demand.
-pub fn partials_dir(create: bool) -> Option<PathBuf> {
-    let dir = crate::tools::cache_dir().join("partials");
+/// Where yt-dlp keeps fragments and partial files: a hidden folder beside the videos, not in
+/// the cache. Same volume matters — yt-dlp finishes the merge in its temp folder and then moves
+/// the result, and a move across volumes is a full copy of a file that can be gigabytes.
+pub fn partials_dir(root: &std::path::Path, create: bool) -> Option<PathBuf> {
+    let dir = root.join(".ytgrab-tmp");
     if create && std::fs::create_dir_all(&dir).is_err() {
         return None;
     }
@@ -800,8 +819,8 @@ pub fn partials_dir(create: bool) -> Option<PathBuf> {
 
 /// Delete half-written files left in the fragment folder. Only called once every job in the
 /// session has stopped, so a live download can never lose its own fragments.
-fn sweep_partials() -> usize {
-    let Some(dir) = partials_dir(false) else {
+fn sweep_partials(root: &std::path::Path) -> usize {
+    let Some(dir) = partials_dir(root, false) else {
         return 0;
     };
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1446,6 +1465,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "network: real yt-dlp run, checks where the fragments land"]
+    fn a_real_download_keeps_its_fragments_in_the_hidden_folder() {
+        let ytdlp = match crate::tools::detect().ytdlp {
+            Some(p) => p,
+            None => panic!("yt-dlp is required for this test"),
+        };
+        let dir = std::env::temp_dir().join("ytgrab-paths-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = cfg_for_tests();
+        cfg.dir = dir.clone();
+        cfg.parallel = 1;
+        // This IP gets the "confirm you're not a bot" page from the anonymous client, so the
+        // test uses the same cookie path the app would.
+        cfg.cookies = crate::settings::Browser::Firefox;
+        // A small, long-lived video: the point is the paths, not the bytes.
+        let entry = Entry { id: "dQw4w9WgXcQ".into(), secs: 213, ..entry_at(1, None, false) };
+        let args = download_args(&entry, &cfg, &dir.join("%(title)s.%(ext)s"));
+        let out = Command::new(&ytdlp)
+            .args(&args)
+            .arg("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            .output()
+            .expect("yt-dlp");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        let files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let video = files.iter().find(|f| f.ends_with(".mp4") || f.ends_with(".webm"));
+        assert!(video.is_some(), "no video in the folder: {files:?}");
+        assert!(
+            !files.iter().any(|f| f.ends_with(".part") || f.contains(".f1")),
+            "fragments left beside the video: {files:?}"
+        );
+        let tmp = dir.join(".ytgrab-tmp");
+        assert!(tmp.is_dir(), "the temp folder was never used: {files:?}");
+        let left: Vec<String> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(left.is_empty(), "temp folder not emptied: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore = "network: drives the real fast engine"]
     fn the_fast_engine_writes_the_file_where_the_app_expects_it() {
         let grab = tools::bin_dir().join(if cfg!(windows) { "ytgrab.exe" } else { "ytgrab" });
@@ -1638,14 +1705,19 @@ mod tests {
         let mut cfg = cfg_for_tests();
         cfg.archive = Some(std::path::PathBuf::from("seen.txt"));
         let dir = std::path::PathBuf::from("C:/out");
+        cfg.dir = dir.clone();
         let args = download_args(&entry_at(1, None, false), &cfg, &dir.join("v.mp4"));
-        let temp = args.windows(2).find(|w| w[0] == "-P").map(|w| w[1].clone());
+        let home = args.windows(2).find(|w| w[0] == "-P" && w[1].starts_with("home:"));
+        let temp = args.windows(2).find(|w| w[0] == "-P" && w[1].starts_with("temp:"));
+        let out = args.windows(2).find(|w| w[0] == "-o").map(|w| w[1].clone());
+        assert!(home.is_some(), "the folder must be a yt-dlp path: {args:?}");
         assert!(
-            temp.as_deref().is_some_and(|t| t.starts_with("temp:")),
-            "fragments must be redirected to the cache: {args:?}"
+            temp.is_some_and(|t| t[1].ends_with(".ytgrab-tmp")),
+            "fragments belong beside the videos: {args:?}"
         );
-        let plain = download_args(&entry_at(1, None, false), &cfg, &dir.join("v.mp4"));
-        assert!(plain.iter().any(|a| a == "--download-archive"), "{plain:?}");
+        // `-o` carries the name only — an absolute `-o` makes yt-dlp ignore `-P temp:`.
+        assert_eq!(out.as_deref(), Some("v.mp4"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--download-archive"), "{args:?}");
         let retry = download_args(&entry_at(1, None, true), &cfg, &dir.join("v.mp4"));
         assert!(!retry.iter().any(|a| a == "--download-archive"), "{retry:?}");
     }
