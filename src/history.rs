@@ -70,3 +70,27 @@ pub fn append(entry: &Entry) {
 pub fn clear() {
     let _ = fs::remove_file(path());
 }
+
+/// Keep only the newest `keep` entries on disk. Called when a session finishes rather than per
+/// row, so a 50-song batch rewrites the file once.
+pub fn trim(keep: usize) {
+    if keep == 0 {
+        return;
+    }
+    let all = load();
+    if all.len() <= keep {
+        return;
+    }
+    let kept: Vec<&Entry> = all.iter().take(keep).collect();
+    let mut text = String::new();
+    for e in kept {
+        if let Ok(line) = serde_json::to_string(e) {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    if let Some(dir) = path().parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(path(), text);
+}

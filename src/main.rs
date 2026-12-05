@@ -11,6 +11,7 @@ mod textinput;
 mod thumbs;
 mod tools;
 mod util;
+mod watch;
 
 use std::collections::HashMap;
 use std::fs;
@@ -27,24 +28,89 @@ use gpui::{
 };
 
 use engine::{Cfg, Control, Envelope, Entry, Item, Job, Msg, Status};
-use settings::{Browser, Engine, Format, Quality, RateLimit, Settings, SponsorBlock, SubLang};
+use settings::{
+    Accent, Browser, Density, Engine, Format, Quality, RateLimit, Settings, SponsorBlock, SubLang,
+    Theme,
+};
 use textinput::{InputEvent, TextInput};
 use tools::{Found, Tool};
 
 // ───────────────────────────── palette ─────────────────────────────
 
-const CRUST: u32 = 0x11111b;
-const MANTLE: u32 = 0x181825;
-const BASE: u32 = 0x1e1e2e;
-const SURFACE0: u32 = 0x313244;
-const SURFACE1: u32 = 0x45475a;
-const OVERLAY: u32 = 0x6c7086;
-const SUBTEXT: u32 = 0xa6adc8;
-const TEXT: u32 = 0xcdd6f4;
-const MAUVE: u32 = 0xcba6f7;
-const GREEN: u32 = 0xa6e3a1;
-const RED: u32 = 0xf38ba8;
-const YELLOW: u32 = 0xf9e2af;
+/// Every colour the window draws with. Two settings pick them — the accent, and dark or light —
+/// and swapping the whole table is what lets a chip repaint the app without a palette threaded
+/// through every render function.
+#[derive(Clone, Copy)]
+pub struct Pal {
+    pub crust: u32,
+    pub mantle: u32,
+    pub base: u32,
+    pub surface0: u32,
+    pub surface1: u32,
+    pub overlay: u32,
+    pub subtext: u32,
+    pub text: u32,
+    pub accent: u32,
+    pub green: u32,
+    pub red: u32,
+    pub yellow: u32,
+}
+
+impl Pal {
+    /// Catppuccin Mocha.
+    pub const DARK: Pal = Pal {
+        crust: 0x11111b,
+        mantle: 0x181825,
+        base: 0x1e1e2e,
+        surface0: 0x313244,
+        surface1: 0x45475a,
+        overlay: 0x6c7086,
+        subtext: 0xa6adc8,
+        text: 0xcdd6f4,
+        accent: 0x2dd4bf,
+        green: 0xa6e3a1,
+        red: 0xf38ba8,
+        yellow: 0xf9e2af,
+    };
+
+    /// Catppuccin Latte.
+    pub const LIGHT: Pal = Pal {
+        crust: 0xdce0e8,
+        mantle: 0xe6e9ef,
+        base: 0xeff1f5,
+        surface0: 0xccd0da,
+        surface1: 0xbcc0cc,
+        overlay: 0x8c8fa1,
+        subtext: 0x6c6f85,
+        text: 0x4c4f69,
+        accent: 0x2dd4bf,
+        green: 0x40a02b,
+        red: 0xd20f39,
+        yellow: 0xdf8e1d,
+    };
+}
+
+static PAL: std::sync::RwLock<Pal> = std::sync::RwLock::new(Pal::DARK);
+
+/// A copy of the live palette; cheap enough to call per element.
+fn pal() -> Pal {
+    *PAL.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Recolour the app from settings. Called at boot, and again whenever the accent or theme chip
+/// is clicked, before the window is told to redraw.
+fn set_palette(s: &Settings) {
+    let mut p = if s.theme.is_light() { Pal::LIGHT } else { Pal::DARK };
+    p.accent = s.accent.rgb();
+    if let Ok(mut w) = PAL.write() {
+        *w = p;
+    }
+}
+
+/// The accent at a given opacity (`0x26` ≈ 15%), for tints that should follow the accent.
+fn accent_alpha(a: u32) -> u32 {
+    (pal().accent << 8) | (a & 0xff)
+}
 
 // ───────────────────────────── state ─────────────────────────────
 
@@ -61,11 +127,26 @@ enum Phase {
 enum Tab {
     Downloads,
     History,
+    /// Playlists on a timer: new songs land in the music folder by themselves.
+    Watching,
+    /// Every knob, on its own screen — the queue stays a queue.
+    Settings,
 }
 
 // Tab switching as real key bindings rather than a key handler: the text input has focus, so a
 // handler on the root element never sees Ctrl+H.
-gpui::actions!(ytgrab, [ToggleHistory, ShowDownloads, ShowHistory]);
+gpui::actions!(
+    ytgrab,
+    [ToggleHistory, ShowDownloads, ShowHistory, ShowWatching, ShowSettings]
+);
+
+/// What a watched-playlist check reports back to the UI once its fetch has finished.
+enum WatchMsg {
+    /// The playlist's name and everything it currently holds.
+    Read(Vec<Item>),
+    /// The link could not be read.
+    Failed(String),
+}
 
 enum ToolsState {
     Checking,
@@ -137,6 +218,17 @@ struct Downloader {
     saved: HashMap<String, PathBuf>,
     thumbs: thumbs::Pool,
 
+    /// Playlists checked on a timer: anything new in them is queued without being asked about.
+    watches: Vec<watch::Watch>,
+    /// The watch whose playlist is being read right now, if any.
+    watch_busy: Option<String>,
+    /// One line about the last check, shown on the Watching tab.
+    watch_note: String,
+    /// Set by "Get all": the next read of that playlist queues everything in it.
+    watch_all: bool,
+    /// The watch whose download is running, so its songs are marked seen as they land.
+    watch_active: Option<String>,
+
     /// When the last frame's smoothing step ran; the step is capped at `anim::MAX_DT`.
     last_frame: Instant,
     /// Eased copy of `stats.overall`, drawn by the summary bar.
@@ -152,6 +244,7 @@ impl Downloader {
             cx.new(|cx| TextInput::new(cx, "Paste one or more YouTube video or playlist links"));
         cx.subscribe(&input, |this, _, ev: &InputEvent, cx| this.on_input_event(ev, cx)).detach();
         let settings = Settings::load();
+        set_palette(&settings);
         Self {
             input,
             scroll: UniformListScrollHandle::new(),
@@ -180,6 +273,11 @@ impl Downloader {
             window_active: true,
             gen: 0,
             thumbs: thumbs::Pool::new(),
+            watches: watch::load(),
+            watch_busy: None,
+            watch_note: String::new(),
+            watch_all: false,
+            watch_active: None,
             last_frame: Instant::now(),
             overall_shown: 0.0,
             primary_hover: 0.0,
@@ -206,6 +304,15 @@ impl Downloader {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(1500)).await;
             if this.update(cx, |this, cx| this.poll_clipboard(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
+        // Watched playlists: the launch check runs once the tools are known to be there (the
+        // detect result calls back into `check_watches`), and the timer takes it from there.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(60)).await;
+            if this.update(cx, |this, cx| this.check_watches(cx)).is_err() {
                 break;
             }
         })
@@ -336,7 +443,13 @@ impl Downloader {
                 idx,
                 id: it.id.clone(),
                 title: it.title.clone(),
-                playlist: it.playlist.clone(),
+                // Without playlist folders every video lands in one directory, so the playlist
+                // name stops being part of where it goes — but keeps its numbering.
+                playlist: if self.settings.playlist_folders {
+                    it.playlist.clone()
+                } else {
+                    None
+                },
                 pos: it.pos,
                 pad: it.pad,
                 secs: util::duration_secs(&it.duration),
@@ -373,11 +486,215 @@ impl Downloader {
             return;
         }
         f(&mut self.settings);
+        // The accent and the light/dark switch repaint everything, so the table is rebuilt
+        // before the next frame is drawn rather than at the next restart.
+        set_palette(&self.settings);
         self.saver.submit(self.settings.clone());
         cx.notify();
     }
 
-    // ── tools: detect / install / update ──
+    // ── watching playlists ──
+
+    /// Put the playlist in the link box on the watch list.
+    fn watch_current(&mut self, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).text().to_string();
+        let url = util::split_urls(&text)
+            .into_iter()
+            .find(|u| u.contains("list=") || u.contains("/playlist"));
+        let Some(url) = url else {
+            self.watch_note = "Paste a playlist link in the box above first.".into();
+            cx.notify();
+            return;
+        };
+        if !watch::add(&mut self.watches, &url) {
+            self.watch_note = "That playlist is already on the list.".into();
+            cx.notify();
+            return;
+        }
+        watch::save(&self.watches);
+        self.watch_note = "Saved. Checking what's in it now…".into();
+        // Read it straight away so the row gets a real name and a baseline.
+        self.watch_all = false;
+        self.check_one(&url, cx);
+    }
+
+    /// Check every watch whose interval has come round.
+    fn check_watches(&mut self, cx: &mut Context<Self>) {
+        if self.watch_busy.is_some() || self.phase != Phase::Idle || self.needs_setup() {
+            return;
+        }
+        let mins = self.settings.watch_minutes;
+        if mins == 0 {
+            return;
+        }
+        let url = watch::due(&self.watches, u64::from(mins) * 60, util::now_secs());
+        if let Some(url) = url {
+            self.check_one(&url, cx);
+        }
+    }
+
+    /// Read one playlist on a thread of its own; the result comes back through `on_watch_msg`.
+    fn check_one(&mut self, url: &str, cx: &mut Context<Self>) {
+        if self.watch_busy.is_some() || self.needs_setup() {
+            return;
+        }
+        self.watch_busy = Some(url.to_string());
+        self.watch_note = format!("Reading {}…", self.watch_label(url));
+        let cfg = self.cfg();
+        let url = url.to_string();
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            // The fetch runs on its own channel so a watch check never disturbs a download.
+            let (etx, erx) = async_channel::unbounded::<Envelope>();
+            let ctl = Arc::new(Control::default());
+            let inner = ctl.clone();
+            std::thread::spawn(move || engine::run_session(Job::Fetch(vec![url]), cfg, inner, 0, etx));
+            let mut items = Vec::new();
+            let mut err = None;
+            while let Ok(env) = erx.recv_blocking() {
+                match env.msg {
+                    Msg::Items(mut found) => items.append(&mut found),
+                    Msg::FetchError(e) => err = Some(e),
+                    Msg::FetchDone => break,
+                    _ => {}
+                }
+            }
+            let msg = if items.is_empty() {
+                WatchMsg::Failed(err.unwrap_or_else(|| "that playlist looks empty".into()))
+            } else {
+                WatchMsg::Read(items)
+            };
+            let _ = tx.send_blocking(msg);
+        });
+        Self::pump(cx, rx, Self::on_watch_msg);
+        cx.notify();
+    }
+
+    fn watch_label(&self, url: &str) -> String {
+        self.watches
+            .iter()
+            .find(|w| w.url == url)
+            .map(|w| {
+                if w.title.is_empty() {
+                    url.to_string()
+                } else {
+                    w.title.clone()
+                }
+            })
+            .unwrap_or_else(|| url.to_string())
+    }
+
+    fn on_watch_msg(&mut self, msg: WatchMsg, cx: &mut Context<Self>) {
+        let Some(url) = self.watch_busy.take() else { return };
+        let now = util::now_secs();
+        let label = self.watch_label(&url);
+        match msg {
+            WatchMsg::Failed(e) => {
+                // Checked anyway: a broken link should not be retried every minute.
+                watch::record(&mut self.watches, &url, "", &[], now);
+                watch::save(&self.watches);
+                self.watch_note = format!("{label}: {e}");
+            }
+            WatchMsg::Read(items) => {
+                let title = items.iter().find_map(|i| i.playlist.clone()).unwrap_or_default();
+                let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+                let (seen, untouched) = self
+                    .watches
+                    .iter()
+                    .find(|w| w.url == url)
+                    .map(|w| (w.seen.clone(), w.checked == 0 && w.seen.is_empty()))
+                    .unwrap_or_default();
+                let want_all = std::mem::replace(&mut self.watch_all, false);
+                // The first read only notes what is already there, unless the user asked for it
+                // all: a playlist someone has been curating for years is not 900 downloads.
+                let baseline = untouched && !want_all;
+                let mut fresh: Vec<Item> = items
+                    .into_iter()
+                    .filter(|i| baseline || !seen.contains(&i.id))
+                    .collect();
+                if baseline {
+                    watch::record(&mut self.watches, &url, &title, &ids, now);
+                    watch::save(&self.watches);
+                    self.watch_note = format!(
+                        "{}: {} song{} on the list from now on. Nothing queued yet.",
+                        if title.is_empty() { &label } else { &title },
+                        ids.len(),
+                        if ids.len() == 1 { "" } else { "s" }
+                    );
+                } else if fresh.is_empty() {
+                    watch::record(&mut self.watches, &url, &title, &[], now);
+                    watch::save(&self.watches);
+                    self.watch_note = format!(
+                        "{}: nothing new.",
+                        if title.is_empty() { &label } else { &title }
+                    );
+                } else {
+                    watch::record(&mut self.watches, &url, &title, &[], now);
+                    watch::save(&self.watches);
+                    self.watch_note = format!(
+                        "{}: {} new — downloading.",
+                        if title.is_empty() { &label } else { &title },
+                        fresh.len()
+                    );
+                    for it in &mut fresh {
+                        it.selected = true;
+                        it.status = Status::Queued;
+                    }
+                    self.items = fresh;
+                    self.stats = Stats::default();
+                    self.saved.clear();
+                    self.tab = Tab::Downloads;
+                    // Recorded per song once it lands, so a failure is retried next check.
+                    self.watch_active = Some(url);
+                    self.begin_download(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Queue everything a watch already holds — the deliberate "give me the whole playlist".
+    fn watch_get_all(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Some(w) = self.watches.iter_mut().find(|w| w.url == url) {
+            w.seen.clear();
+            w.checked = 0;
+        }
+        self.watch_all = true;
+        self.check_one(url, cx);
+    }
+
+    fn watch_remove(&mut self, url: &str, cx: &mut Context<Self>) {
+        self.watches.retain(|w| w.url != url);
+        watch::save(&self.watches);
+        self.watch_note = "Removed. Its songs stay where they are.".into();
+        cx.notify();
+    }
+
+    fn watch_pause(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Some(w) = self.watches.iter_mut().find(|w| w.url == url) {
+            w.enabled = !w.enabled;
+        }
+        watch::save(&self.watches);
+        cx.notify();
+    }
+
+    /// Delete half-finished files from the partials folder.
+    fn sweep_partials(&mut self, cx: &mut Context<Self>) {
+        let root = self.settings.out_dir.clone();
+        let (files, bytes) = std::thread::spawn(move || engine::clean_partials(&root))
+            .join()
+            .unwrap_or((0, 0));
+        self.status = if files == 0 {
+            "No leftover files to clean up.".into()
+        } else {
+            format!(
+                "Cleaned up {files} leftover file{} ({:.1} MB).",
+                if files == 1 { "" } else { "s" },
+                bytes as f64 / 1_048_576.0
+            )
+        };
+        cx.notify();
+    }
 
     fn run_detect(&mut self, cx: &mut Context<Self>) {
         self.tools_state = ToolsState::Checking;
@@ -435,12 +752,18 @@ impl Downloader {
         cx.notify();
     }
 
-    fn on_tool_msg(&mut self, msg: ToolMsg, _cx: &mut Context<Self>) {
+    fn on_tool_msg(&mut self, msg: ToolMsg, cx: &mut Context<Self>) {
         match msg {
             ToolMsg::Detected(found) => {
                 let ok = found.ready() && (found.deno.is_some() || self.setup_skipped);
                 self.tools = found;
                 self.tools_state = if ok { ToolsState::Ready } else { ToolsState::NeedSetup };
+                // Tools are known now, which is what a watch check was waiting for.
+                if ok && !self.watches.is_empty() {
+                    if self.settings.watch_on_launch {
+                        self.check_watches(cx);
+                    }
+                }
             }
             ToolMsg::Installing(label, p) => self.tools_state = ToolsState::Installing { label, p },
             ToolMsg::Failed(e) => self.tools_state = ToolsState::Failed(e),
@@ -770,7 +1093,11 @@ impl Downloader {
                             title: it.title.clone(),
                             folder: engine::target_dir(
                                 &self.session_dir,
-                                it.playlist.as_deref(),
+                                if self.settings.playlist_folders {
+                                    it.playlist.as_deref()
+                                } else {
+                                    None
+                                },
                             ),
                             path: saved,
                             when: util::now_secs(),
@@ -833,6 +1160,30 @@ impl Downloader {
                 };
                 if self.settings.notify_done && !self.window_active && !self.cancelling {
                     notify::send("ytgrab: downloads finished", &self.status);
+                }
+                // Only now is the history file worth rewriting.
+                history::trim(self.settings.history_limit);
+                // A watched playlist counts a song as delivered only once it has landed, so a
+                // failure is picked up again by the next check.
+                if let Some(url) = self.watch_active.take() {
+                    let ids: Vec<String> = self
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.status, Status::Done | Status::Skipped))
+                        .map(|i| i.id.clone())
+                        .collect();
+                    watch::record(&mut self.watches, &url, "", &ids, util::now_secs());
+                    watch::save(&self.watches);
+                }
+                if self.settings.open_when_done && !self.cancelling && self.stats.failed == 0 {
+                    let done = self
+                        .items
+                        .iter()
+                        .filter(|i| i.selected && matches!(i.status, Status::Done | Status::Skipped))
+                        .count();
+                    if done > 0 {
+                        util::open_file(&self.result_target());
+                    }
                 }
             }
         }
@@ -959,11 +1310,39 @@ fn chip(id: (&'static str, usize), label: &str, active: bool) -> Stateful<Div> {
         .text_sm()
         .cursor_pointer()
         .border_1()
-        .border_color(if active { rgb(MAUVE) } else { rgb(SURFACE1) })
-        .bg(if active { rgba(0xcba6f726) } else { rgb(CRUST) })
-        .text_color(if active { rgb(MAUVE) } else { rgb(SUBTEXT) })
-        .hover(|s| s.bg(rgb(SURFACE0)))
+        .border_color(if active { rgb(pal().accent) } else { rgb(pal().surface1) })
+        .bg(if active { rgba(accent_alpha(0x26)) } else { rgb(pal().crust) })
+        .text_color(if active { rgb(pal().accent) } else { rgb(pal().subtext) })
+        .hover(|s| s.bg(rgb(pal().surface0)))
         .child(label.to_string())
+}
+
+/// An accent chip carries its colour on itself — a dot and the label in that colour, so the row
+/// demonstrates what picking it does rather than describing it.
+fn accent_chip(id: (&'static str, usize), a: Accent, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .text_sm()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if active { rgb(a.rgb()) } else { rgb(pal().surface1) })
+        .bg(if active { rgba((a.rgb() << 8) | 0x26) } else { rgb(pal().crust) })
+        .text_color(rgb(a.rgb()))
+        .hover(|s| s.bg(rgb(pal().surface0)))
+        .child(div().child("●"))
+        .child(
+            Accent::ALL
+                .iter()
+                .find(|(v, _)| *v == a)
+                .map(|(_, name)| name.to_string())
+                .unwrap_or_default(),
+        )
 }
 
 fn group(label: &str, chips: Vec<Stateful<Div>>) -> Div {
@@ -971,12 +1350,12 @@ fn group(label: &str, chips: Vec<Stateful<Div>>) -> Div {
         .flex()
         .items_center()
         .gap_2()
-        .child(div().text_xs().text_color(rgb(OVERLAY)).child(label.to_string()))
+        .child(div().text_xs().text_color(rgb(pal().overlay)).child(label.to_string()))
         .children(chips)
 }
 
 fn card() -> Div {
-    div().rounded_xl().bg(rgb(BASE)).border_1().border_color(rgb(SURFACE0))
+    div().rounded_xl().bg(rgb(pal().base)).border_1().border_color(rgb(pal().surface0))
 }
 
 fn checkbox(on: bool) -> Div {
@@ -986,9 +1365,9 @@ fn checkbox(on: bool) -> Div {
         .flex_none()
         .rounded_md()
         .border_1()
-        .border_color(if on { rgb(MAUVE) } else { rgb(SURFACE1) })
-        .bg(if on { rgb(MAUVE) } else { rgb(CRUST) })
-        .text_color(rgb(CRUST))
+        .border_color(if on { rgb(pal().accent) } else { rgb(pal().surface1) })
+        .bg(if on { rgb(pal().accent) } else { rgb(pal().crust) })
+        .text_color(rgb(pal().crust))
         .text_xs()
         .flex()
         .items_center()
@@ -1011,7 +1390,7 @@ fn progress_bar(frac: f32, color: u32, height: f32) -> Div {
         .h(px(height))
         .w_full()
         .rounded_full()
-        .bg(rgb(SURFACE0))
+        .bg(rgb(pal().surface0))
         .child(div().h_full().w(relative(frac.clamp(0.0, 1.0))).rounded_full().bg(rgb(color)))
 }
 
@@ -1045,7 +1424,7 @@ fn primary_button(id: &'static str, label: String, color: u32) -> Stateful<Div> 
         .py_2()
         .rounded_lg()
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(CRUST))
+        .text_color(rgb(pal().crust))
         .bg(rgb(color))
         .cursor_pointer()
         .child(label)
@@ -1094,7 +1473,7 @@ impl Downloader {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(OVERLAY))
+                                    .text_color(rgb(pal().overlay))
                                     .child("Paste a link. Get the video."),
                             ),
                     ),
@@ -1115,6 +1494,22 @@ impl Downloader {
                                 self.tab == Tab::History,
                             )
                             .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::History, cx))),
+                        )
+                        .child(
+                            chip(
+                                ("tab", 2),
+                                &if self.watches.is_empty() {
+                                    "Watching".to_string()
+                                } else {
+                                    format!("Watching ({})", self.watches.len())
+                                },
+                                self.tab == Tab::Watching,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Watching, cx))),
+                        )
+                        .child(
+                            chip(("tab", 3), "Settings", self.tab == Tab::Settings)
+                                .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Settings, cx))),
                         )
                         .when(self.phase == Phase::Idle, |d| {
                             let label = match &self.outdated {
@@ -1147,9 +1542,9 @@ impl Downloader {
         let rows = Tool::ALL.into_iter().map(|t| {
             let found = self.tools.get(t);
             let (glyph, col) = match (found.is_some(), t.required()) {
-                (true, _) => ("✓", GREEN),
-                (false, true) => ("✕", RED),
-                (false, false) => ("!", YELLOW),
+                (true, _) => ("✓", pal().green),
+                (false, true) => ("✕", pal().red),
+                (false, false) => ("!", pal().yellow),
             };
             let where_ = match found {
                 Some(p) if p.starts_with(tools::bin_dir()) => "managed by ytgrab".to_string(),
@@ -1169,9 +1564,9 @@ impl Downloader {
                         .flex()
                         .flex_col()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(t.label()))
-                        .child(div().text_xs().text_color(rgb(OVERLAY)).child(t.purpose())),
+                        .child(div().text_xs().text_color(rgb(pal().overlay)).child(t.purpose())),
                 )
-                .child(div().text_xs().text_color(rgb(SUBTEXT)).child(where_))
+                .child(div().text_xs().text_color(rgb(pal().subtext)).child(where_))
         });
 
         let progress = match &self.tools_state {
@@ -1187,12 +1582,12 @@ impl Downloader {
             .child(div().text_lg().font_weight(FontWeight::BOLD).child(headline))
             .when(!body.is_empty(), |d| {
                 d.child(
-                    div().text_sm().text_color(rgb(if failed { RED } else { SUBTEXT })).child(body),
+                    div().text_sm().text_color(rgb(if failed { pal().red } else { pal().subtext })).child(body),
                 )
             })
             .child(div().flex().flex_col().children(rows))
             .when(matches!(self.tools_state, ToolsState::Installing { .. }), |d| {
-                d.child(progress_bar(progress, MAUVE, 8.0))
+                d.child(progress_bar(progress, pal().accent, 8.0))
             })
             .when(!busy, |d| {
                 d.child(
@@ -1204,7 +1599,7 @@ impl Downloader {
                             primary_button(
                                 "setup",
                                 if failed { "Try again" } else { "Set up" }.into(),
-                                MAUVE,
+                                pal().accent,
                             )
                             .on_click(cx.listener(|this, _, _, cx| this.run_install(cx))),
                         )
@@ -1237,10 +1632,10 @@ impl Downloader {
             .px_4()
             .py_2()
             .rounded_xl()
-            .bg(rgba(0xcba6f71a))
+            .bg(rgba(accent_alpha(0x1a)))
             .border_1()
-            .border_color(rgb(MAUVE))
-            .child(div().text_sm().text_color(rgb(MAUVE)).child(if more > 0 {
+            .border_color(rgb(pal().accent))
+            .child(div().text_sm().text_color(rgb(pal().accent)).child(if more > 0 {
                 format!("{} YouTube links on your clipboard", urls.len())
             } else {
                 "YouTube link on your clipboard".to_string()
@@ -1251,11 +1646,11 @@ impl Downloader {
                     .min_w_0()
                     .truncate()
                     .text_sm()
-                    .text_color(rgb(SUBTEXT))
+                    .text_color(rgb(pal().subtext))
                     .child(first),
             )
             .child(
-                primary_button("offer-go", "Download".into(), MAUVE)
+                primary_button("offer-go", "Download".into(), pal().accent)
                     .py_1()
                     .text_sm()
                     .on_click(cx.listener(|this, _, _, cx| this.accept_offer(cx))),
@@ -1274,9 +1669,9 @@ impl Downloader {
         let links = util::split_urls(self.input.read(cx).text()).len();
 
         let (label, color) = match self.phase {
-            Phase::Idle => ("Download".to_string(), MAUVE),
-            Phase::Review => (format!("Download {}", self.selected_count()), MAUVE),
-            Phase::Fetching | Phase::Running => ("Cancel".to_string(), RED),
+            Phase::Idle => ("Download".to_string(), pal().accent),
+            Phase::Review => (format!("Download {}", self.selected_count()), pal().accent),
+            Phase::Fetching | Phase::Running => ("Cancel".to_string(), pal().red),
         };
 
         card()
@@ -1284,7 +1679,7 @@ impl Downloader {
             .items_center()
             .gap_2()
             .p_2()
-            .border_color(rgb(SURFACE1))
+            .border_color(rgb(pal().surface1))
             .child(
                 div()
                     .flex_1()
@@ -1295,9 +1690,9 @@ impl Downloader {
                     .px_3()
                     .py_2()
                     .rounded_lg()
-                    .bg(rgb(CRUST))
+                    .bg(rgb(pal().crust))
                     .border_1()
-                    .border_color(if focused && editable { rgb(MAUVE) } else { rgb(SURFACE1) })
+                    .border_color(if focused && editable { rgb(pal().accent) } else { rgb(pal().surface1) })
                     .overflow_hidden()
                     .child(self.input.clone())
                     .when(links > 1, |d| {
@@ -1305,7 +1700,7 @@ impl Downloader {
                             div()
                                 .flex_none()
                                 .text_xs()
-                                .text_color(rgb(MAUVE))
+                                .text_color(rgb(pal().accent))
                                 .child(format!("{links} links")),
                         )
                     }),
@@ -1317,9 +1712,9 @@ impl Downloader {
                         .px_3()
                         .py_2()
                         .rounded_lg()
-                        .bg(rgb(SURFACE0))
+                        .bg(rgb(pal().surface0))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(SURFACE1)))
+                        .hover(|s| s.bg(rgb(pal().surface1)))
                         .on_click(cx.listener(|this, _, _, cx| this.paste_button(cx)))
                         .child("Paste"),
                 )
@@ -1340,7 +1735,67 @@ impl Downloader {
             )
     }
 
-    fn options_card(&self, cx: &mut Context<Self>) -> Div {
+    /// The Settings screen: every knob in one card, then where the files live. Options apply as
+    /// they are clicked — the absence of a Save button is the point.
+    fn settings_view(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.options_card(cx, false))
+            .child(
+                card()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Where things live"))
+                    .child(self.path_row("Downloads", &self.settings.out_dir, cx))
+                    .child(self.path_row("Settings", &Settings::path(), cx))
+                    .child(self.path_row("Data", &tools::data_dir(), cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal().overlay))
+                            .child("Picks save themselves. yt-dlp updates live in Data/bin."),
+                    ),
+            )
+    }
+
+    fn path_row(&self, label: &str, path: &std::path::Path, cx: &mut Context<Self>) -> Div {
+        let target = path.to_path_buf();
+        let shown = path.display().to_string();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(90.))
+                    .text_xs()
+                    .text_color(rgb(pal().overlay))
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(pal().subtext))
+                    .child(shown),
+            )
+            .child(
+                chip(("pr", label.len()), "Open", false).on_click(
+                    cx.listener(move |_, _, _, _| util::reveal(&target)),
+                ),
+            )
+    }
+
+    /// Every option, on the Settings screen; `only_basics` gives the single row of choices the
+    /// download screen also carries — same chips, same position, one source.
+    fn options_card(&self, cx: &mut Context<Self>, only_basics: bool) -> Div {
         let st = self.settings.clone();
         let on_off = [(true, "On"), (false, "Off")];
 
@@ -1355,6 +1810,26 @@ impl Downloader {
             st.parallel,
             |s, v| s.parallel = v,
         );
+        let accent: Vec<Stateful<Div>> = Accent::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &(a, _))| {
+                accent_chip(("acc", i), a, st.accent == a)
+                    .on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.accent = a)))
+            })
+            .collect();
+        let theme = self.opt(cx, "theme", &Theme::ALL, st.theme, |s, v| s.theme = v);
+        let density = self.opt(cx, "dens", &Density::ALL, st.density, |s, v| s.density = v);
+        let appearance = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_5()
+            .gap_y_2()
+            .pt_2()
+            .child(group("Accent", accent))
+            .child(group("Theme", theme))
+            .child(group("Density", density));
 
         let basics = div()
             .flex()
@@ -1368,7 +1843,7 @@ impl Downloader {
                 d.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(OVERLAY))
+                        .text_color(rgb(pal().overlay))
                         .child("Fast engine not found — put ytgrab in %APPDATA%\\ytgrab\\bin"),
                 )
             })
@@ -1379,13 +1854,13 @@ impl Downloader {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_xs().text_color(rgb(OVERLAY)).child("Save to"))
+                    .child(div().text_xs().text_color(rgb(pal().overlay)).child("Save to"))
                     .child(
                         div()
                             .max_w(px(260.))
                             .truncate()
                             .text_sm()
-                            .text_color(rgb(SUBTEXT))
+                            .text_color(rgb(pal().subtext))
                             .child(st.out_dir.display().to_string()),
                     )
                     .child(chip(("folder", 0), "Change", false).on_click(
@@ -1394,20 +1869,25 @@ impl Downloader {
                     .child(chip(("folder", 1), "Open", false).on_click(
                         cx.listener(|this, _, _, _| util::reveal(&this.settings.out_dir)),
                     ))
-                    .child(
-                        chip(
-                            ("adv", 0),
-                            if self.show_advanced { "Fewer options" } else { "More options" },
-                            self.show_advanced,
+                    .when(self.tab != Tab::Settings, |d| {
+                        d.child(
+                            chip(("adv", 0), "All settings", false).on_click(
+                                cx.listener(|this, _, _, cx| this.set_tab(Tab::Settings, cx)),
+                            ),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_advanced = !this.show_advanced;
-                            cx.notify();
-                        })),
-                    ),
+                    }),
             );
 
-        let advanced = self.show_advanced.then(|| {
+        // The download screen carries this one row and nothing else; the Settings screen is the
+        // full page, so it is the default home for everything below.
+        if only_basics {
+            return card().px_4().py_3().child(basics);
+        }
+
+        // The Settings screen is where options live, so everything is open there and the toggle
+        // only exists on the download screen's compact card.
+        let wide = self.tab == Tab::Settings || self.show_advanced;
+        let advanced = wide.then(|| {
             let subs = self.opt(cx, "subs", &on_off, st.subtitles, |s, v| s.subtitles = v);
             let sub_lang = self.opt(cx, "slang", &SubLang::ALL, st.sub_langs, |s, v| s.sub_langs = v);
             let meta = self.opt(cx, "meta", &on_off, st.embed_meta, |s, v| s.embed_meta = v);
@@ -1439,6 +1919,28 @@ impl Downloader {
             );
             let notify = self.opt(cx, "note", &on_off, st.notify_done, |s, v| s.notify_done = v);
             let motion = self.opt(cx, "anim", &on_off, st.animations, |s, v| s.animations = v);
+            let open_done = self.opt(
+                cx,
+                "opendone",
+                &on_off,
+                st.open_when_done,
+                |s, v| s.open_when_done = v,
+            );
+            let pl_folders = self.opt(
+                cx,
+                "plfold",
+                &on_off,
+                st.playlist_folders,
+                |s, v| s.playlist_folders = v,
+            );
+            let history_limit = self.opt(
+                cx,
+                "hist",
+                &[(50usize, "50"), (100, "100"), (200, "200"), (0, "All")],
+                st.history_limit,
+                |s, v| s.history_limit = v,
+            );
+
             div()
                 .flex()
                 .flex_wrap()
@@ -1448,7 +1950,7 @@ impl Downloader {
                 .pt_3()
                 .mt_1()
                 .border_t_1()
-                .border_color(rgb(SURFACE0))
+                .border_color(rgb(pal().surface0))
                 .child(group("Subtitles", subs))
                 .child(group("Subtitle languages", sub_lang))
                 .child(group("Cover + tags", meta))
@@ -1466,12 +1968,25 @@ impl Downloader {
                 .child(group("Clipboard", clip))
                 .child(group("Notify when done", notify))
                 .child(group("Animations", motion))
+                .child(group("Open when done", open_done))
+                .child(group("Playlist folders", pl_folders))
+                .child(group("History size", history_limit))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().text_xs().text_color(rgb(OVERLAY)).child("Trouble?"))
+                        .child(div().text_xs().text_color(rgb(pal().overlay)).child("Leftovers?"))
+                        .child(chip(("sweep", 0), "Clean temp files", false).on_click(
+                            cx.listener(|this, _, _, cx| this.sweep_partials(cx)),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(rgb(pal().overlay)).child("Trouble?"))
                         .child(chip(("diag", 0), "Copy diagnostics", false).on_click(
                             cx.listener(|this, _, _, cx| this.copy_diagnostics(cx)),
                         )),
@@ -1485,6 +2000,7 @@ impl Downloader {
             .px_4()
             .py_3()
             .child(basics)
+            .child(appearance)
             .when_some(advanced, |d, a| d.child(a))
     }
 
@@ -1548,7 +2064,7 @@ impl Downloader {
                                 d.child(
                                     div()
                                         .text_sm()
-                                        .text_color(rgb(RED))
+                                        .text_color(rgb(pal().red))
                                         .child(format!("· {} failed", stats.failed)),
                                 )
                             }),
@@ -1559,7 +2075,7 @@ impl Downloader {
                             .items_center()
                             .gap_2()
                             .text_sm()
-                            .text_color(rgb(SUBTEXT))
+                            .text_color(rgb(pal().subtext))
                             .child(format!("{:.0}%", stats.overall * 100.0))
                             .when(retry_count > 0 && idle, |d| {
                                 d.child(
@@ -1576,7 +2092,7 @@ impl Downloader {
                             }),
                     ),
             )
-            .child(progress_bar(self.overall_shown, if finished { GREEN } else { MAUVE }, 8.0))
+            .child(progress_bar(self.overall_shown, if finished { pal().green } else { pal().accent }, 8.0))
     }
 
     fn row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1585,20 +2101,20 @@ impl Downloader {
         let dim = !it.selected && !review;
 
         let (glyph, glyph_col) = match &it.status {
-            Status::Queued => ("·", OVERLAY),
-            Status::Active => ("↓", MAUVE),
-            Status::Merging => ("…", YELLOW),
-            Status::Done => ("✓", GREEN),
-            Status::Skipped => ("=", SUBTEXT),
-            Status::Failed(_) => ("✕", RED),
-            Status::Cancelled => ("–", OVERLAY),
+            Status::Queued => ("·", pal().overlay),
+            Status::Active => ("↓", pal().accent),
+            Status::Merging => ("…", pal().yellow),
+            Status::Done => ("✓", pal().green),
+            Status::Skipped => ("=", pal().subtext),
+            Status::Failed(_) => ("✕", pal().red),
+            Status::Cancelled => ("–", pal().overlay),
         };
         // The bar draws the eased value; `bar_col` still follows the real status.
         let bar_col = match &it.status {
-            Status::Done | Status::Skipped => GREEN,
-            Status::Failed(_) => RED,
-            Status::Active | Status::Merging => MAUVE,
-            _ => SURFACE1,
+            Status::Done | Status::Skipped => pal().green,
+            Status::Failed(_) => pal().red,
+            Status::Active | Status::Merging => pal().accent,
+            _ => pal().surface1,
         };
         let meta = if dim {
             "Not selected".to_string()
@@ -1622,7 +2138,7 @@ impl Downloader {
                 Status::Cancelled => "Cancelled".into(),
             }
         };
-        let meta_col = if matches!(it.status, Status::Failed(_)) { RED } else { SUBTEXT };
+        let meta_col = if matches!(it.status, Status::Failed(_)) { pal().red } else { pal().subtext };
 
         let lead: AnyElement = if review {
             checkbox(it.selected).into_any_element()
@@ -1649,7 +2165,7 @@ impl Downloader {
                 .h(px(36.))
                 .flex_none()
                 .rounded_md()
-                .bg(rgb(SURFACE0))
+                .bg(rgb(pal().surface0))
                 .into_any_element(),
         };
 
@@ -1663,14 +2179,14 @@ impl Downloader {
 
         let row = div()
             .id(("row", ix))
-            .h(px(60.))
+            .h(px(60.0 * self.settings.density.pad()))
             .w_full()
             .px_4()
             .flex()
             .items_center()
             .gap_3()
             .border_b_1()
-            .border_color(rgb(SURFACE0))
+            .border_color(rgb(pal().surface0))
             .when(dim, |d| d.opacity(0.45))
             .hover(|s| s.bg(rgba(0xffffff08)))
             .when(review, |d| {
@@ -1689,7 +2205,7 @@ impl Downloader {
                     .child(div().truncate().text_sm().child(it.title.clone()))
                     .child(progress_bar(it.shown, bar_col, 3.0))
                     .when(!subtitle.is_empty(), |d| {
-                        d.child(div().truncate().text_xs().text_color(rgb(OVERLAY)).child(subtitle))
+                        d.child(div().truncate().text_xs().text_color(rgb(pal().overlay)).child(subtitle))
                     }),
             )
             .child(
@@ -1736,10 +2252,10 @@ impl Downloader {
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .text_color(rgb(OVERLAY))
+                    .text_color(rgb(pal().overlay))
                     .child(headline)
                     .when(fetching, |d| {
-                        d.child(div().w(px(220.)).child(anim::indeterminate_bar(on, MAUVE)))
+                        d.child(div().w(px(220.)).child(anim::indeterminate_bar(on, pal().accent)))
                     })
                     .child(
                         div()
@@ -1780,7 +2296,7 @@ impl Downloader {
             .items_center()
             .gap_3()
             .border_b_1()
-            .border_color(rgb(SURFACE0))
+            .border_color(rgb(pal().surface0))
             .hover(|s| s.bg(rgba(0xffffff08)))
             .child(
                 div()
@@ -1794,7 +2310,7 @@ impl Downloader {
                         div()
                             .truncate()
                             .text_xs()
-                            .text_color(rgb(OVERLAY))
+                            .text_color(rgb(pal().overlay))
                             .child(format!("{} · {}", util::format_local(e.when), folder)),
                     ),
             )
@@ -1811,6 +2327,227 @@ impl Downloader {
             )))
     }
 
+    /// The Watching tab: the playlists on a timer, and the knobs for the timer itself.
+    fn watching_view(&self, cx: &mut Context<Self>) -> Div {
+        let rows: Vec<Div> = self
+            .watches
+            .iter()
+            .map(|w| {
+                let url = w.url.clone();
+                let name = if w.title.is_empty() { w.url.clone() } else { w.title.clone() };
+                let last = if w.checked == 0 {
+                    "not checked yet".to_string()
+                } else {
+                    format!("checked {}", util::ago(w.checked))
+                };
+                let paused = !w.enabled;
+                let busy = self.watch_busy.as_deref() == Some(w.url.as_str());
+                let url_for_get = url.clone();
+                let url_for_now = url.clone();
+                let url_for_pause = url.clone();
+                let url_for_remove = url.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(pal().surface0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(if paused { pal().overlay } else { pal().text }))
+                                    .truncate()
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(pal().overlay))
+                                    .child(format!(
+                                        "{}{}{}",
+                                        last,
+                                        if paused { " · paused" } else { "" },
+                                        if w.seen.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · {} known", w.seen.len())
+                                        }
+                                    )),
+                            ),
+                    )
+                    .child(
+                        chip(("w-now", w.url.len()), "Check now", false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.watch_all = false;
+                                this.check_one(&url_for_now, cx)
+                            }),
+                        ),
+                    )
+                    .child(
+                        chip(("w-get", w.url.len()), "Get all", false).on_click(cx.listener(
+                            move |this, _, _, cx| this.watch_get_all(&url_for_get, cx),
+                        )),
+                    )
+                    .child(
+                        chip(
+                            ("w-pause", w.url.len()),
+                            if paused { "Resume" } else { "Pause" },
+                            paused,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.watch_pause(&url_for_pause, cx)
+                        })),
+                    )
+                    .child(
+                        chip(("w-rm", w.url.len()), "✕", false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.watch_remove(&url_for_remove, cx)
+                            })),
+                    )
+                    .when(busy, |d| d.opacity(0.6))
+            })
+            .collect();
+
+        let body: AnyElement = if self.watches.is_empty() {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .text_color(rgb(pal().overlay))
+                .child(div().text_lg().child("Nothing on watch"))
+                .child(div().text_sm().child("Paste a playlist link, then press Watch this playlist."))
+                .child(div().text_sm().child("New songs in it download on their own."))
+                .into_any_element()
+        } else {
+            div()
+                .id("watches")
+                .size_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .children(rows)
+                .into_any_element()
+        };
+
+        let intervals: [(u32, &str); 4] = [(0, "Off"), (15, "15m"), (30, "30m"), (60, "1h")];
+        let current = if intervals.iter().any(|(m, _)| *m == self.settings.watch_minutes) {
+            self.settings.watch_minutes
+        } else {
+            30
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                card()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_3()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(if self.watches.len() == 1 {
+                        "1 playlist on watch".to_string()
+                    } else {
+                        format!("{} playlists on watch", self.watches.len())
+                    }))
+                    .child(
+                        chip(("w-add", 0), "Watch this playlist", false).on_click(
+                            cx.listener(|this, _, _, cx| this.watch_current(cx)),
+                        ),
+                    ),
+            )
+            .when(!self.watch_note.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgb(if self.watch_busy.is_some() {
+                            pal().accent
+                        } else {
+                            pal().subtext
+                        }))
+                        .child(self.watch_note.clone()),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded_xl()
+                    .bg(rgb(pal().base))
+                    .border_1()
+                    .border_color(rgb(pal().surface0))
+                    .overflow_hidden()
+                    .child(body),
+            )
+            .child(
+                card()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(pal().overlay))
+                                    .child("Check for new songs"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .children(self.opt(
+                                        cx,
+                                        "w-int",
+                                        &intervals,
+                                        current,
+                                        |s, m| s.watch_minutes = m,
+                                    ))
+                                    .child(
+                                        chip(
+                                            ("w-launch", 0),
+                                            "On launch",
+                                            self.settings.watch_on_launch,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.edit(cx, |s| s.watch_on_launch = !s.watch_on_launch)
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal().overlay))
+                            .child("Only checks while ytgrab is open, and never during a download."),
+                    ),
+            )
+    }
+
     fn history_view(&self, cx: &mut Context<Self>) -> Div {
         let body: AnyElement = if self.history.is_empty() {
             div()
@@ -1820,7 +2557,7 @@ impl Downloader {
                 .items_center()
                 .justify_center()
                 .gap_1()
-                .text_color(rgb(OVERLAY))
+                .text_color(rgb(pal().overlay))
                 .child(div().text_lg().child("No downloads yet"))
                 .child(div().text_sm().child("Finished downloads are listed here."))
                 .into_any_element()
@@ -1865,9 +2602,9 @@ impl Downloader {
                     .flex_1()
                     .min_h_0()
                     .rounded_xl()
-                    .bg(rgb(BASE))
+                    .bg(rgb(pal().base))
                     .border_1()
-                    .border_color(rgb(SURFACE0))
+                    .border_color(rgb(pal().surface0))
                     .overflow_hidden()
                     .child(body),
             )
@@ -1897,13 +2634,19 @@ impl Render for Downloader {
             .on_action(
                 cx.listener(|this, _: &ShowHistory, _window, cx| this.set_tab(Tab::History, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &ShowWatching, _window, cx| this.set_tab(Tab::Watching, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowSettings, _window, cx| this.set_tab(Tab::Settings, cx)),
+            )
             .size_full()
             .flex()
             .flex_col()
             .gap_3()
             .p_6()
-            .bg(rgb(MANTLE))
-            .text_color(rgb(TEXT))
+            .bg(rgb(pal().mantle))
+            .text_color(rgb(pal().text))
             .child(self.header(cx));
 
         if self.needs_setup() {
@@ -1926,6 +2669,34 @@ impl Render for Downloader {
             ));
         }
 
+        if self.tab == Tab::Watching {
+            return root.child(anim::fade(
+                self.watching_view(cx),
+                "watching-in",
+                on,
+                1.0,
+                anim::SLIDE_PX,
+            ));
+        }
+
+        if self.tab == Tab::Settings {
+            return root.child(anim::fade(
+                div()
+                    .id("settings")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(self.settings_view(cx)),
+                "settings-in",
+                on,
+                1.0,
+                anim::SLIDE_PX,
+            ));
+        }
+
         if let Some(urls) = self.clip_offer.clone() {
             root = root.child(anim::fade(
                 self.clip_banner(&urls, cx),
@@ -1937,7 +2708,15 @@ impl Render for Downloader {
         }
         root = root
             .child(self.input_card(window, cx))
-            .child(anim::fade(self.options_card(cx), "options-in", on, 1.0, anim::SLIDE_PX));
+            // The same basics row as the Settings screen, so format/quality/folder are still one
+            // click while downloading; everything else stays behind the Settings tab.
+            .child(anim::fade(
+                self.options_card(cx, true),
+                "options-in",
+                on,
+                1.0,
+                anim::SLIDE_PX,
+            ));
         if !self.items.is_empty() {
             root = root.child(anim::fade(
                 self.summary_card(cx),
@@ -1953,16 +2732,16 @@ impl Render for Downloader {
                 .flex_1()
                 .min_h_0()
                 .rounded_xl()
-                .bg(rgb(BASE))
+                .bg(rgb(pal().base))
                 .border_1()
-                .border_color(rgb(SURFACE0))
+                .border_color(rgb(pal().surface0))
                 .overflow_hidden()
                 .child(self.queue_view(cx)),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(if self.fatal { rgb(RED) } else { rgb(OVERLAY) })
+                .text_color(if self.fatal { rgb(pal().red) } else { rgb(pal().overlay) })
                 .child(self.status.clone()),
         )
     }

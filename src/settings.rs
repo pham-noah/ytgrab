@@ -163,6 +163,106 @@ impl Browser {
     }
 }
 
+/// The one colour that makes the app yours: buttons, progress, selection, focus.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Accent {
+    Teal,
+    Mauve,
+    Blue,
+    Green,
+    Amber,
+    Rose,
+}
+
+impl Accent {
+    pub const ALL: [(Accent, &'static str); 6] = [
+        (Accent::Teal, "Teal"),
+        (Accent::Mauve, "Mauve"),
+        (Accent::Blue, "Blue"),
+        (Accent::Green, "Green"),
+        (Accent::Amber, "Amber"),
+        (Accent::Rose, "Rose"),
+    ];
+
+    pub fn rgb(self) -> u32 {
+        match self {
+            Accent::Teal => 0x2dd4bf,
+            Accent::Mauve => 0xcba6f7,
+            Accent::Blue => 0x89b4fa,
+            Accent::Green => 0xa6e3a1,
+            Accent::Amber => 0xf9e2af,
+            Accent::Rose => 0xf38ba8,
+        }
+    }
+}
+
+/// Dark, light, or whatever Windows is set to.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Theme {
+    Dark,
+    Light,
+    System,
+}
+
+impl Theme {
+    pub const ALL: [(Theme, &'static str); 3] =
+        [(Theme::Dark, "Dark"), (Theme::Light, "Light"), (Theme::System, "System")];
+
+    /// Whether to draw with the light palette right now.
+    pub fn is_light(self) -> bool {
+        match self {
+            Theme::Dark => false,
+            Theme::Light => true,
+            Theme::System => system_prefers_light(),
+        }
+    }
+}
+
+/// Windows' "app mode" — light unless the user picked dark for apps.
+#[cfg(windows)]
+fn system_prefers_light() -> bool {
+    use std::os::windows::process::CommandExt;
+    // Reading the registry through reg.exe avoids a winapi dependency for one boolean.
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "/v",
+            "AppsUseLightTheme",
+        ])
+        .creation_flags(0x0800_0000)
+        .output();
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).contains("0x1"),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn system_prefers_light() -> bool {
+    false
+}
+
+/// How much air each row gets.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Density {
+    Comfy,
+    Compact,
+}
+
+impl Density {
+    pub const ALL: [(Density, &'static str); 2] =
+        [(Density::Comfy, "Comfy"), (Density::Compact, "Compact")];
+
+    /// Vertical padding inside a video row.
+    pub fn pad(self) -> f32 {
+        match self {
+            Density::Comfy => 10.0,
+            Density::Compact => 5.0,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -170,6 +270,8 @@ pub struct Settings {
     pub quality: Quality,
     pub format: Format,
     pub parallel: usize,
+    /// Start downloading the moment a link is pasted or typed. Off by default: a pasted link is
+    /// easy to mistype, and starting a download is not something to do by accident.
     pub auto_start: bool,
     pub review_playlists: bool,
     pub subtitles: bool,
@@ -186,6 +288,24 @@ pub struct Settings {
     /// Motion on/off — the reduced-motion switch. Off draws every animated element in its
     /// end state and stops the per-frame smoothing entirely.
     pub animations: bool,
+    /// The colour buttons and progress use.
+    pub accent: Accent,
+    pub theme: Theme,
+    pub density: Density,
+    /// Open the file in its player when a single-video session finishes.
+    pub open_when_done: bool,
+    /// Save playlists into their own folder (`<dir>/<playlist>/`).
+    pub playlist_folders: bool,
+    /// yt-dlp `-o` template, minus the extension.
+    pub filename: String,
+    /// How many History rows to keep; 0 keeps everything.
+    pub history_limit: usize,
+    /// Look for a newer ytgrab on GitHub at launch.
+    pub check_updates: bool,
+    /// How often a watched playlist is re-read, in minutes; 0 pauses watching entirely.
+    pub watch_minutes: u32,
+    /// Check watched playlists once when the app starts, not just on the timer.
+    pub watch_on_launch: bool,
 }
 
 impl Default for Settings {
@@ -195,7 +315,7 @@ impl Default for Settings {
             quality: Quality::Best,
             format: Format::Mp4,
             parallel: 3,
-            auto_start: true,
+            auto_start: false,
             review_playlists: true,
             subtitles: false,
             sub_langs: SubLang::English,
@@ -208,6 +328,16 @@ impl Default for Settings {
             notify_done: true,
             engine: Engine::Auto,
             animations: true,
+            accent: Accent::Teal,
+            theme: Theme::Dark,
+            density: Density::Comfy,
+            open_when_done: false,
+            playlist_folders: true,
+            filename: "%(title)s".into(),
+            history_limit: 100,
+            check_updates: true,
+            watch_minutes: 30,
+            watch_on_launch: true,
         }
     }
 }
@@ -250,7 +380,8 @@ impl Default for Saver {
 }
 
 impl Settings {
-    fn path() -> PathBuf {
+    /// Where `settings.json` lives — the Settings screen shows it so the file is findable.
+    pub fn path() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("ytgrab")
