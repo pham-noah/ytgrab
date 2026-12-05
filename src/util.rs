@@ -238,6 +238,49 @@ pub fn explorer_cmdline(path: &Path, select: bool) -> String {
     }
 }
 
+/// "4m ago" / "3h ago" / "2d ago" for a unix timestamp, for rows that hold a time and no date.
+pub fn ago(then: u64) -> String {
+    let d = now_secs().saturating_sub(then);
+    if d < 60 {
+        "just now".into()
+    } else if d < 3600 {
+        format!("{}m ago", d / 60)
+    } else if d < 86_400 {
+        format!("{}h ago", d / 3600)
+    } else {
+        format!("{}d ago", d / 86_400)
+    }
+}
+
+/// Play a file with whatever Windows (or the desktop) has registered for it. Distinct from
+/// `reveal`, which shows the file in its folder.
+pub fn open_file(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("explorer.exe");
+        cmd.raw_arg(format!("\"{}\"", path.display()));
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut cmd = Command::new("open");
+        cmd.arg(path);
+        cmd
+    };
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let mut cmd = {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(path);
+        cmd
+    };
+    hide_window(&mut cmd);
+    let _ = cmd.spawn();
+}
+
 /// Show `path` in the file manager without waiting for it. A file appears selected in its
 /// folder; a folder just opens. When the path is gone — the file was renamed or deleted —
 /// the nearest folder that still exists is opened instead of nothing happening.

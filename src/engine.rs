@@ -848,6 +848,33 @@ fn download_args(entry: &Entry, cfg: &Cfg, template: &std::path::Path) -> Vec<St
         .collect()
 }
 
+/// Remove everything left behind in the partials folder — half-written files from cancelled or
+/// crashed runs. Returns how many files went, and how many bytes. The per-session sweep
+/// (`sweep_partials`) only touches files it knows are partials; this is the "clean up now"
+/// button, so it empties the folder.
+pub fn clean_partials(root: &std::path::Path) -> (usize, u64) {
+    let Some(dir) = partials_dir(root, false) else {
+        return (0, 0);
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return (0, 0);
+    };
+    let mut files = 0;
+    let mut bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&path).is_ok() {
+                files += 1;
+                bytes += size;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&dir);
+    (files, bytes)
+}
+
 /// Where yt-dlp keeps fragments and partial files: a hidden folder beside the videos, not in
 /// the cache. Same volume matters — yt-dlp finishes the merge in its temp folder and then moves
 /// the result, and a move across volumes is a full copy of a file that can be gigabytes.

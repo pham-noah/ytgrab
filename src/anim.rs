@@ -101,7 +101,7 @@ pub fn indeterminate_bar(on: bool, color: u32) -> AnyElement {
         .h(px(8.))
         .w_full()
         .rounded_full()
-        .bg(rgb(crate::SURFACE0))
+        .bg(rgb(crate::pal().surface0))
         .overflow_hidden();
     let seg = div().h_full().w(relative(INDET_WIDTH)).rounded_full().bg(rgb(color));
     if on {
