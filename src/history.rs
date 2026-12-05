@@ -19,6 +19,9 @@ pub struct Entry {
     pub id: String,
     pub title: String,
     pub folder: PathBuf,
+    /// The file itself, when the engine reported it. Older entries have none.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
     /// Unix seconds (UTC).
     pub when: u64,
 }

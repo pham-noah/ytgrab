@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod anim;
 mod engine;
 mod grab;
@@ -10,6 +12,7 @@ mod thumbs;
 mod tools;
 mod util;
 
+use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -129,6 +132,9 @@ struct Downloader {
     saver: settings::Saver,
     /// Newer yt-dlp version found by the launch-time check, shown on the update chip.
     outdated: Option<String>,
+    /// Where each finished video landed, by video id. The engine only knows it at the end, and
+    /// "Open folder" needs the file, not the folder it might be in.
+    saved: HashMap<String, PathBuf>,
     thumbs: thumbs::Pool,
 
     /// When the last frame's smoothing step ran; the step is capped at `anim::MAX_DT`.
@@ -153,6 +159,7 @@ impl Downloader {
             session_dir: settings.out_dir.clone(),
             saver: settings::Saver::new(),
             outdated: None,
+            saved: HashMap::new(),
             settings,
             show_advanced: false,
             tab: Tab::Downloads,
@@ -338,19 +345,25 @@ impl Downloader {
             .collect()
     }
 
-    /// The folder to open when a session finishes: the playlist folder if everything came
-    /// from one playlist, otherwise the main download folder.
-    fn result_folder(&self) -> PathBuf {
+    /// What "Open folder" shows: the file itself when exactly one video finished, otherwise the
+    /// folder they went into. Both come from the session the download ran in, not from settings
+    /// the user may have changed since.
+    fn result_target(&self) -> PathBuf {
         let done: Vec<&Item> = self
             .items
             .iter()
             .filter(|i| i.selected && matches!(i.status, Status::Done | Status::Skipped))
             .collect();
+        if done.len() == 1 {
+            if let Some(path) = self.saved.get(&done[0].id) {
+                return path.clone();
+            }
+        }
         let first = done.first().and_then(|i| i.playlist.clone());
         if first.is_some() && done.iter().all(|i| i.playlist == first) {
-            engine::target_dir(&self.settings.out_dir, first.as_deref())
+            engine::target_dir(&self.session_dir, first.as_deref())
         } else {
-            self.settings.out_dir.clone()
+            self.session_dir.clone()
         }
     }
 
@@ -733,6 +746,13 @@ impl Downloader {
             }
             Msg::Status(i, st) => {
                 let mut record: Option<history::Entry> = None;
+                // Read before the mutable borrow below: the engine sends `Saved` first, so the
+                // file is already known by the time the row reaches Done.
+                let saved = self
+                    .items
+                    .get(i)
+                    .map(|it| it.id.clone())
+                    .and_then(|id| self.saved.get(&id).cloned());
                 if let Some(it) = self.items.get_mut(i) {
                     match &st {
                         Status::Done | Status::Skipped => it.progress = 1.0,
@@ -752,6 +772,7 @@ impl Downloader {
                                 &self.session_dir,
                                 it.playlist.as_deref(),
                             ),
+                            path: saved,
                             when: util::now_secs(),
                         });
                     }
@@ -766,6 +787,11 @@ impl Downloader {
             Msg::Note(idx, note) => {
                 if let Some(it) = self.items.get_mut(idx) {
                     it.note = note;
+                }
+            }
+            Msg::Saved { idx, path } => {
+                if let Some(id) = self.items.get(idx).map(|it| it.id.clone()) {
+                    self.saved.insert(id, path);
                 }
             }
             Msg::Progress { idx, p, speed, eta } => {
@@ -1058,17 +1084,7 @@ impl Downloader {
                     .items_center()
                     .gap_3()
                     .child(
-                        div()
-                            .w(px(36.))
-                            .h(px(36.))
-                            .rounded_lg()
-                            .bg(rgb(MAUVE))
-                            .text_color(rgb(CRUST))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_weight(FontWeight::BOLD)
-                            .child("↓"),
+                        img(logo_path()).w(px(36.)).h(px(36.)),
                     )
                     .child(
                         div()
@@ -1376,7 +1392,7 @@ impl Downloader {
                         cx.listener(|this, _, _, cx| this.pick_folder(cx)),
                     ))
                     .child(chip(("folder", 1), "Open", false).on_click(
-                        cx.listener(|this, _, _, cx| cx.reveal_path(&this.settings.out_dir)),
+                        cx.listener(|this, _, _, _| util::reveal(&this.settings.out_dir)),
                     ))
                     .child(
                         chip(
@@ -1553,9 +1569,8 @@ impl Downloader {
                             })
                             .when(stats.done > 0 && idle, |d| {
                                 d.child(chip(("open-result", 0), "Open folder", false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        let dir = this.result_folder();
-                                        cx.reveal_path(&dir)
+                                    cx.listener(|this, _, _, _| {
+                                        util::reveal(&this.result_target())
                                     }),
                                 ))
                             }),
@@ -1784,9 +1799,10 @@ impl Downloader {
                     ),
             )
             .child(chip(("h-open", ix), "Open", false).on_click(cx.listener(
-                move |this, _, _, cx| {
+                move |this, _, _, _| {
+                    // The file when it is known and still there, else the folder it went into.
                     if let Some(e) = this.history.get(ix) {
-                        cx.reveal_path(&e.folder)
+                        util::reveal(e.path.as_deref().unwrap_or(&e.folder));
                     }
                 },
             )))
@@ -1950,6 +1966,18 @@ impl Render for Downloader {
                 .child(self.status.clone()),
         )
     }
+}
+
+/// The icon in the header is the same mark as the one in the taskbar, so it is the shipped PNG
+/// written next to the data files once: GPUI's `img` reads images from disk, not from `include_bytes!`.
+fn logo_path() -> PathBuf {
+    let dir = tools::data_dir();
+    let path = dir.join("icon.png");
+    if !path.is_file() {
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(&path, include_bytes!("../assets/icon.png"));
+    }
+    path
 }
 
 fn main() {

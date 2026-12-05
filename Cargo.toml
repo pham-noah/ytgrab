@@ -8,6 +8,9 @@ license = "MIT"
 repository = "https://github.com/pham-noah/ytgrab"
 readme = "README.md"
 
+[build-dependencies]
+winres = "0.1"
+
 [dependencies]
 gpui = "0.2"
 async-channel = "2"

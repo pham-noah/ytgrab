@@ -94,6 +94,8 @@ pub enum Msg {
     Status(usize, Status),
     /// Which engine this row is running on, and why it is not the other one.
     Note(usize, String),
+    /// Where the finished file landed, so the UI can point at the file itself.
+    Saved { idx: usize, path: PathBuf },
     Progress { idx: usize, p: f32, speed: String, eta: String },
     Finished,
 }
@@ -571,6 +573,41 @@ fn expected_streams(streams: &Streams, id: &str, default: u32) -> u32 {
         .copied()
         .unwrap_or(default)
         .max(1)
+}
+
+/// The path a yt-dlp line names, with the quotes it puts around a merge target removed.
+/// `[download] <path> has already been downloaded` names the same file its Destination line did.
+fn path_after(line: &str, prefix: &str) -> Option<PathBuf> {
+    let rest = line.strip_prefix(prefix)?.trim();
+    let rest = rest.strip_suffix(" has already been downloaded").unwrap_or(rest);
+    let rest = rest.trim().trim_matches('"').trim();
+    (!rest.is_empty()).then(|| PathBuf::from(rest))
+}
+
+/// The file a finished run left behind. yt-dlp downloads into `<dir>/.ytgrab-tmp` and only then
+/// extracts or merges into `dir`, keeping the stem and changing the extension, so the last path
+/// it printed is usually a fragment that no longer exists. The file in `dir` itself is the answer.
+fn settled(dir: &std::path::Path, printed: Option<PathBuf>) -> Option<PathBuf> {
+    let printed = printed?;
+    if printed.is_file() && printed.parent() == Some(dir) {
+        return Some(printed);
+    }
+    let stem = printed.file_stem()?.to_os_string();
+    let newest = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.file_stem() == Some(stem.as_os_str()))
+        .filter_map(|p| {
+            let at = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            Some((at, p))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0));
+    match newest {
+        Some((_, path)) => Some(path),
+        // The download folder had nothing with that name: the printed path is all we know.
+        None => printed.is_file().then_some(printed),
+    }
 }
 
 /// Everything the download commands pass except `-o`, the progress template and the URLs.
@@ -1092,6 +1129,7 @@ fn download_grab(
             } else {
                 false
             };
+            out.send(Msg::Saved { idx, path: path.clone() });
             out.send(Msg::Note(
                 idx,
                 if tagged { "fast engine · tagged" } else { "fast engine" }.into(),
@@ -1181,6 +1219,10 @@ fn download_one(entry: &Entry, cfg: &Cfg, ctl: &Control, out: &Chan) -> Result<O
     let mut formats: Vec<String> = Vec::new();
     let mut best = 0.0f32;
     let mut skipped = false;
+    // Where the file really lands: the download target first, then whatever a merge, extract or
+    // convert step renamed it to. Only ever sent once the run has succeeded.
+    let mut dest: Option<PathBuf> = None;
+    let mut final_path: Option<PathBuf> = None;
     let mut last_sent = Instant::now() - Duration::from_secs(1);
 
     if let Some(stdout) = child.stdout.take() {
@@ -1210,8 +1252,22 @@ fn download_one(entry: &Entry, cfg: &Cfg, ctl: &Control, out: &Chan) -> Result<O
                 }
             } else if line.contains("has already been recorded in the archive") {
                 skipped = true;
-            } else if line.starts_with("[download] Destination:") {
+            } else if let Some(p) = path_after(&line, "[download] Destination:") {
+                // The pre-merge file, or the finished one when nothing gets merged.
+                dest = Some(p);
                 out.send(Msg::Status(idx, Status::Active));
+            } else if line.ends_with("has already been downloaded") {
+                if let Some(p) = path_after(&line, "[download] ") {
+                    dest = Some(p);
+                }
+            } else if let Some(p) = path_after(&line, "[Merger] Merging formats into ")
+                .or_else(|| path_after(&line, "[ExtractAudio] Destination:"))
+                .or_else(|| path_after(&line, "[VideoConvertor] Destination:"))
+                .or_else(|| path_after(&line, "[FixupM3u8] Destination:"))
+            {
+                // A merge replaces the fragment name with the real one; the last name wins.
+                final_path = Some(p);
+                out.send(Msg::Status(idx, Status::Merging));
             } else if line.starts_with("[Merger]")
                 || line.starts_with("[ExtractAudio]")
                 || line.starts_with("[VideoConvertor]")
@@ -1238,6 +1294,11 @@ fn download_one(entry: &Entry, cfg: &Cfg, ctl: &Control, out: &Chan) -> Result<O
         ))),
         Err(e) => Err(format!("could not wait for yt-dlp: {e}")),
     };
+    if matches!(outcome, Ok(Outcome::Done) | Ok(Outcome::Skipped)) {
+        if let Some(path) = settled(&dir, final_path.or(dest)) {
+            out.send(Msg::Saved { idx, path });
+        }
+    }
     logfile::line(&format!(
         "{id}: {} in {:.1}s",
         match &outcome {
@@ -1601,6 +1662,50 @@ mod tests {
         assert_eq!(format_count("[download] Destination: x.mp4"), None);
         assert_eq!(format_count("[info] Downloading 0 format(s)"), None);
         assert_eq!(format_count("Downloading playlist"), None);
+    }
+
+    /// "Open folder" is only as good as the path: the merge step renames the fragment, so the
+    /// last name yt-dlp prints is the file that exists.
+    #[test]
+    fn the_saved_path_comes_from_the_last_path_a_run_prints() {
+        assert_eq!(
+            path_after("[download] Destination: C:\\v\\T.f137.mp4", "[download] Destination:"),
+            Some(PathBuf::from("C:\\v\\T.f137.mp4"))
+        );
+        assert_eq!(
+            path_after("[Merger] Merging formats into \"C:\\v\\T.mp4\"", "[Merger] Merging formats into "),
+            Some(PathBuf::from("C:\\v\\T.mp4"))
+        );
+        assert_eq!(
+            path_after(
+                "[download] C:\\v\\T.mp4 has already been downloaded",
+                "[download] "
+            ),
+            Some(PathBuf::from("C:\\v\\T.mp4"))
+        );
+        assert_eq!(path_after("[download] Destination:", "[download] Destination:"), None);
+    }
+
+    /// The extract step moves the file out of `.ytgrab-tmp` and renames `.webm` to `.mp3`: the
+    /// path "Open folder" gets must be the one that exists afterwards.
+    #[test]
+    fn a_path_left_in_the_temp_folder_settles_on_the_real_file() {
+        let root = std::env::temp_dir().join(format!("ytgrab-settled-{}", std::process::id()));
+        let out = root.join("out");
+        let tmp = out.join(".ytgrab-tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let real = out.join("Me at the zoo.mp3");
+        std::fs::write(&real, b"x").unwrap();
+
+        // The fragment yt-dlp printed is gone by the time the run ends.
+        let printed = tmp.join("Me at the zoo.webm");
+        assert_eq!(settled(&out, Some(printed)), Some(real.clone()));
+        // A path already in the download folder is used as-is.
+        assert_eq!(settled(&out, Some(real.clone())), Some(real.clone()));
+        // Nothing printed, nothing to point at.
+        assert_eq!(settled(&out, None), None);
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
     fn cfg_for_tests() -> Cfg {

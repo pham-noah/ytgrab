@@ -1,5 +1,8 @@
 //! Small pure helpers, kept free of GPUI so they can be unit-tested on their own.
 
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn looks_like_url(s: &str) -> bool {
@@ -193,6 +196,93 @@ pub fn format_local(secs: u64) -> String {
     format_at(secs, true)
 }
 
+// ───────────────────────────── revealing files ─────────────────────────────
+
+/// The program and its arguments that make the system file manager point at `path`:
+/// `select` asks for the file inside its folder to be highlighted, otherwise the path is
+/// opened as a folder. Split out from `reveal` so the quoting can be tested. Windows goes
+/// through `explorer_cmdline` instead, since Explorer re-parses its own command line.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn reveal_args(path: &Path, select: bool) -> (&'static str, Vec<OsString>) {
+    if cfg!(target_os = "windows") {
+        // `explorer /select,PATH` must arrive as one argument; a separate `/select` is parsed
+        // as a switch plus a path and Explorer opens Documents instead.
+        let mut arg = OsString::new();
+        if select {
+            arg.push("/select,");
+        }
+        arg.push(path.as_os_str());
+        ("explorer.exe", vec![arg])
+    } else if cfg!(target_os = "macos") {
+        if select {
+            ("open", vec![OsString::from("-R"), path.as_os_str().to_os_string()])
+        } else {
+            ("open", vec![path.as_os_str().to_os_string()])
+        }
+    } else {
+        // xdg-open has no "select": show the folder that holds the file.
+        let dir = if select { path.parent().unwrap_or(path) } else { path };
+        ("xdg-open", vec![dir.as_os_str().to_os_string()])
+    }
+}
+
+/// The command line Explorer needs on Windows. It parses its own arguments, so the quotes must
+/// be in the string: an argument Rust quotes as `"/select,C:\My Videos\T.mp4"` is not understood,
+/// and Explorer quietly opens Documents instead of the file's folder.
+#[cfg(windows)]
+pub fn explorer_cmdline(path: &Path, select: bool) -> String {
+    if select {
+        format!("/select,\"{}\"", path.display())
+    } else {
+        format!("\"{}\"", path.display())
+    }
+}
+
+/// Show `path` in the file manager without waiting for it. A file appears selected in its
+/// folder; a folder just opens. When the path is gone — the file was renamed or deleted —
+/// the nearest folder that still exists is opened instead of nothing happening.
+pub fn reveal(path: &Path) {
+    let (target, select) = if path.is_dir() {
+        (path.to_path_buf(), false)
+    } else if path.is_file() {
+        (path.to_path_buf(), true)
+    } else {
+        match path.ancestors().skip(1).find(|p| p.is_dir()) {
+            Some(dir) => (dir.to_path_buf(), false),
+            None => return,
+        }
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("explorer.exe");
+        cmd.raw_arg(explorer_cmdline(&target, select));
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let (program, args) = reveal_args(&target, select);
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        cmd
+    };
+    hide_window(&mut cmd);
+    // Detached: the file manager should outlive the click, and a failure is not worth a dialog.
+    let _ = cmd.spawn();
+}
+
+/// `CREATE_NO_WINDOW` on Windows, so revealing a file never flashes a console.
+fn hide_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +375,54 @@ mod tests {
         // Any real timezone is within 14 hours, and daylight saving shifts by whole minutes.
         assert!(diff <= 14 * 60, "local {local} vs utc {utc}");
         assert_eq!(format_local(secs).len(), format_at(secs, false).len());
+    }
+
+    /// The whole point of the arguments: Explorer wants `/select,PATH` as ONE argument, and a
+    /// path with a space or a comma in it must not be split or re-quoted.
+    #[test]
+    fn a_file_is_selected_in_its_folder() {
+        let file = Path::new(r"C:\Users\Noah\My Videos\A Title, part 1.mp4");
+        let (program, args) = reveal_args(file, true);
+        assert_eq!(args.len(), 1, "{program} takes exactly one argument for select");
+        if cfg!(windows) {
+            assert_eq!(program, "explorer.exe");
+            assert_eq!(
+                args[0].to_string_lossy(),
+                r"/select,C:\Users\Noah\My Videos\A Title, part 1.mp4"
+            );
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(program, "open");
+            assert_eq!(args[0].to_string_lossy(), "-R");
+            assert_eq!(args[1], file.as_os_str());
+        }
+    }
+
+    /// A folder is passed through untouched: opening `Downloads` must not select `Users`.
+    #[test]
+    fn a_folder_is_opened_rather_than_selected() {
+        let dir = Path::new("Downloads");
+        let (program, args) = reveal_args(dir, false);
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0], dir.as_os_str());
+        assert!(!args[0].to_string_lossy().contains("/select"), "{program}");
+    }
+
+    /// Explorer gets one pre-quoted string, so a title with a space or a comma survives the
+    /// trip: `/select,"C:\v\A Title, part 1.mp4"`.
+    #[cfg(windows)]
+    #[test]
+    fn explorer_gets_one_pre_quoted_argument() {
+        let file = Path::new(r"C:\v\A Title, part 1.mp4");
+        assert_eq!(explorer_cmdline(file, true), r#"/select,"C:\v\A Title, part 1.mp4""#);
+        assert_eq!(explorer_cmdline(Path::new(r"C:\v"), false), r#""C:\v""#);
+    }
+
+    /// On Linux the file's folder is what gets opened, since `xdg-open` cannot highlight a file.
+    #[test]
+    fn the_folder_is_the_fallback_target() {
+        let file = Path::new("videos/Title.mp4");
+        let (_, args) = reveal_args(file, true);
+        let shown = args[0].to_string_lossy().into_owned();
+        assert!(shown.ends_with("Title.mp4") || shown.ends_with("videos"), "{shown}");
     }
 }
