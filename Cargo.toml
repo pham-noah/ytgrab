@@ -1,9 +1,12 @@
 [package]
 name = "ytgrab"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "A fast, friendly YouTube video and playlist downloader"
 authors = ["Aino"]
+license = "MIT"
+repository = "https://github.com/pham-noah/ytgrab"
+readme = "README.md"
 
 [dependencies]
 gpui = "0.2"

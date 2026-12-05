@@ -3,6 +3,15 @@
 Paste one or more YouTube video or playlist links, get the files. A GPUI desktop app that
 drives yt-dlp. First launch downloads yt-dlp, ffmpeg and Deno for you.
 
+![ytgrab](assets/screenshot.png)
+
+## Install
+
+Grab the installer from [Releases](https://github.com/pham-noah/ytgrab/releases/latest) —
+NSIS `.exe` on Windows, `.dmg` on macOS, `.deb`/AppImage on Linux. Nothing else to set up:
+the first launch fetches yt-dlp, ffmpeg and Deno into the app's own folder and keeps them
+updated. To build from source, see [Run](#run) and [Packaging](#packaging).
+
 ## Run
 
     cargo run --release
@@ -168,3 +177,8 @@ unless it carries an EV certificate.
   a session ends. It sits on the download folder's own volume on purpose: yt-dlp merges in its
   temp folder and then *moves* the result, and a move across volumes is a full second copy of
   the file.
+
+## License
+
+MIT — see [LICENSE](LICENSE). yt-dlp, ffmpeg and Deno are downloaded at runtime and keep
+their own licenses; nothing of theirs is compiled into this binary.
