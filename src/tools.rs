@@ -252,6 +252,10 @@ pub fn command(program: Option<&Path>) -> Command {
     if let Ok(joined) = std::env::join_paths(dirs) {
         cmd.env("PATH", joined);
     }
+    // yt-dlp is Python: with its output on a pipe it falls back to the console code page and
+    // writes titles like "Acordeón" as cp1252 bytes. Anything that is not valid UTF-8 used to end
+    // the read early -- a 182-video playlist came back as one video -- so ask for UTF-8 outright.
+    cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     hide_window(&mut cmd);
     // Own process group, so cancelling can kill yt-dlp *and* the ffmpeg it spawned.
     #[cfg(unix)]

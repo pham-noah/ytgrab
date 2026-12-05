@@ -52,8 +52,17 @@ pub fn load() -> Vec<Entry> {
         let _ = fs::write(path(), body);
     }
     entries.reverse();
+    // One row per video: downloading something again should move it back to the top, not clone
+    // it. The file is append-only, so the older copy is dropped here instead of rewritten.
+    dedupe(&mut entries);
     entries.truncate(SHOW);
     entries
+}
+
+/// Keep the first (newest) entry for each video id.
+fn dedupe(entries: &mut Vec<Entry>) {
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|e| seen.insert(e.id.clone()));
 }
 
 pub fn append(entry: &Entry) {
@@ -93,4 +102,30 @@ pub fn trim(keep: usize) {
         let _ = fs::create_dir_all(dir);
     }
     let _ = fs::write(path(), text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, when: u64) -> Entry {
+        Entry {
+            id: id.into(),
+            title: format!("title {id}"),
+            folder: PathBuf::from("."),
+            path: None,
+            when,
+        }
+    }
+
+    /// The file is append-only, so the same video lands in it once per download. History shows
+    /// one row per video — the newest — or a re-download looks like a second file.
+    #[test]
+    fn keeps_only_the_newest_row_per_video() {
+        let mut all = vec![entry("a", 30), entry("b", 20), entry("a", 10), entry("c", 5)];
+        dedupe(&mut all);
+        let ids: Vec<&str> = all.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert_eq!(all[0].when, 30);
+    }
 }

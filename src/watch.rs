@@ -24,6 +24,10 @@ pub struct Watch {
     /// Video ids already queued, so a re-check never downloads the same song twice.
     #[serde(default)]
     pub seen: Vec<String>,
+    /// The folder this playlist's new songs go into. Empty means the download folder in
+    /// Settings, so a watch can be pointed at its own music library.
+    #[serde(default)]
+    pub dir: Option<String>,
 }
 
 fn on() -> bool {
@@ -35,10 +39,35 @@ fn path() -> PathBuf {
 }
 
 pub fn load() -> Vec<Watch> {
-    match std::fs::read_to_string(path()) {
+    let mut list: Vec<Watch> = match std::fs::read_to_string(path()) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
         Err(_) => Vec::new(),
+    };
+    // Entries written before `normalize` existed hold the `watch?v=…&list=…` address YouTube
+    // gave them, which reads as one video. Move them onto their playlist and fold duplicates.
+    let mut fixed: Vec<Watch> = Vec::with_capacity(list.len());
+    for mut w in list.drain(..) {
+        w.url = normalize(&w.url);
+        match fixed.iter_mut().find(|o| o.url == w.url) {
+            Some(old) => {
+                let mut seen = std::mem::take(&mut old.seen);
+                for id in w.seen {
+                    if !seen.contains(&id) {
+                        seen.push(id);
+                    }
+                }
+                old.seen = seen;
+                if old.dir.is_none() {
+                    old.dir = w.dir;
+                }
+                if old.title.is_empty() {
+                    old.title = w.title;
+                }
+            }
+            None => fixed.push(w),
+        }
     }
+    fixed
 }
 
 pub fn save(list: &[Watch]) {
@@ -48,20 +77,63 @@ pub fn save(list: &[Watch]) {
     }
 }
 
+/// The address a watch should actually be checked at.
+///
+/// YouTube hands out `watch?v=…&list=…` when a song is started from inside a playlist, and that
+/// URL makes yt-dlp read one video: a watch added from one recorded nothing and would never see
+/// a new song. `list=` is pulled out into the playlist address it belongs to; everything else is
+/// left as it was, so a single video can still be watched.
+pub fn normalize(url: &str) -> String {
+    let url = url.trim();
+    let Some(list) = id_param(url, "list") else {
+        return url.to_string();
+    };
+    if list.is_empty() {
+        return url.to_string();
+    }
+    format!("https://www.youtube.com/playlist?list={list}")
+}
+
+/// The value of `key=` in a URL's query, whether it looks like a URL or not.
+fn id_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    query
+        .split(['&', '#'])
+        .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+        .map(|v| v.split('&').next().unwrap_or(v).to_string())
+}
+
 /// Add a playlist. False when it is blank or already being watched.
 pub fn add(list: &mut Vec<Watch>, url: &str) -> bool {
-    let url = url.trim();
+    let url = normalize(url);
     if url.is_empty() || list.iter().any(|w| w.url == url) {
         return false;
     }
     list.push(Watch {
-        url: url.to_string(),
+        url: url.clone(),
         title: String::new(),
         checked: 0,
         enabled: true,
         seen: Vec::new(),
+        dir: None,
     });
     true
+}
+
+/// Point one watch at a folder of its own (`None` puts it back on the Settings folder).
+pub fn set_dir(list: &mut Vec<Watch>, url: &str, dir: Option<&str>) {
+    if let Some(w) = list.iter_mut().find(|w| w.url == url) {
+        w.dir = dir.map(|d| d.to_string());
+    }
+}
+
+/// The folder a watch downloads into, or `None` when it follows the Settings folder.
+pub fn dir_of(list: &[Watch], url: &str) -> Option<PathBuf> {
+    list.iter()
+        .find(|w| w.url == url)
+        .and_then(|w| w.dir.clone())
+        .filter(|d| !d.trim().is_empty())
+        .map(PathBuf::from)
 }
 
 /// Record what a check found: the playlist's name, that it ran, and the ids now accounted for.
@@ -99,7 +171,59 @@ mod tests {
             checked: 0,
             enabled: true,
             seen: Vec::new(),
+            dir: None,
         }
+    }
+
+    /// The URL YouTube gives when a song is started inside a playlist reads as one video, so a
+    /// watch added from one found nothing and never saw a new song. It has to become the
+    /// playlist it belongs to; a plain video link is left alone.
+    #[test]
+    fn a_watch_link_is_turned_into_its_playlist() {
+        assert_eq!(
+            normalize("https://www.youtube.com/watch?v=npSw6gt4PqI&list=PLD-OCcgcqIwo&index=3"),
+            "https://www.youtube.com/playlist?list=PLD-OCcgcqIwo"
+        );
+        assert_eq!(
+            normalize(" https://youtube.com/playlist?list=PLfLwGYP80swY&si=bnb-rztpMhuGytfE "),
+            "https://www.youtube.com/playlist?list=PLfLwGYP80swY"
+        );
+        assert_eq!(
+            normalize("https://www.youtube.com/watch?v=npSw6gt4PqI"),
+            "https://www.youtube.com/watch?v=npSw6gt4PqI",
+            "a single video is a legitimate thing to watch"
+        );
+        assert_eq!(normalize("https://www.youtube.com/@someone"), "https://www.youtube.com/@someone");
+    }
+
+    /// A watch link and its playlist are one watch, not two: adding the second address must not
+    /// stack a duplicate beside the first.
+    #[test]
+    fn the_same_playlist_twice_is_one_watch() {
+        let mut list = Vec::new();
+        assert!(add(&mut list, "https://www.youtube.com/playlist?list=PLabc&si=xyz"));
+        assert!(!add(&mut list, "https://www.youtube.com/watch?v=vid&list=PLabc&index=2"));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].url, "https://www.youtube.com/playlist?list=PLabc");
+    }
+
+    /// A watch can be pointed at its own folder, and back at the Settings one; a blank string
+    /// is the same as none, so an empty entry never means "write to the current directory".
+    #[test]
+    fn a_watch_keeps_the_folder_it_was_given() {
+        let mut list = Vec::new();
+        add(&mut list, "p");
+        assert_eq!(dir_of(&list, "p"), None);
+        set_dir(&mut list, "p", Some(r"D:\Music\Chill"));
+        assert_eq!(dir_of(&list, "p"), Some(PathBuf::from(r"D:\Music\Chill")));
+        set_dir(&mut list, "p", Some("   "));
+        assert_eq!(dir_of(&list, "p"), None);
+        set_dir(&mut list, "p", Some("/tmp/x"));
+        set_dir(&mut list, "p", None);
+        assert_eq!(dir_of(&list, "p"), None);
+        // An unknown url changes nothing.
+        set_dir(&mut list, "nope", Some("/tmp/y"));
+        assert_eq!(dir_of(&list, "nope"), None);
     }
 
     #[test]
