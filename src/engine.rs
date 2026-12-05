@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_channel::Sender;
 
@@ -57,6 +57,8 @@ pub struct Item {
     pub pad: usize,
     /// Engine in use for this row (`fast engine`, or `yt-dlp · short video`).
     pub note: String,
+    /// Where a watched playlist wants its new songs, when it was given a folder of its own.
+    pub dir: Option<PathBuf>,
 }
 
 /// One video to download.
@@ -74,6 +76,18 @@ pub struct Entry {
     pub secs: u32,
     /// Set by Retry: ignore the skip-downloaded archive for this one video.
     pub force: bool,
+    /// A folder of its own, from the watched playlist that asked for it. Overrides `Cfg::dir`.
+    pub dir: Option<PathBuf>,
+}
+
+/// Where one video lands. A folder picked for a watched playlist is used exactly as picked --
+/// choosing it was the decision, so no `<playlist>/` is added inside it. Everything else follows
+/// the session's folder and the playlist-folder setting.
+fn dest_dir(entry: &Entry, cfg: &Cfg) -> PathBuf {
+    match &entry.dir {
+        Some(d) => d.clone(),
+        None => target_dir(&cfg.dir, entry.playlist.as_deref()),
+    }
 }
 
 /// Where a video ends up: `<dir>/<playlist>/` for playlists, `<dir>` for single videos.
@@ -274,6 +288,18 @@ fn ytdlp(cfg: &Cfg) -> Command {
 /// yt-dlp's own "[info] <id>: Downloading 2 format(s)" line.
 type Streams = Arc<Mutex<HashMap<String, u32>>>;
 
+/// Lines from a child's output, decoded lossily. `BufRead::lines` stops the whole stream at the
+/// first byte that is not valid UTF-8, which silently truncated playlists (and progress) whenever
+/// a title arrived in another encoding; one bad byte should cost one character, not the read.
+fn lines_lossy<R: std::io::Read>(r: R) -> impl Iterator<Item = String> {
+    BufReader::new(r).split(b'\n').map_while(Result::ok).map(|mut line| {
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        String::from_utf8_lossy(&line).into_owned()
+    })
+}
+
 /// Drain a child's stderr: every line goes to the log, the last `ERROR` line is returned.
 /// When `streams` is given, yt-dlp's own "Downloading 2 format(s)" line is used to learn how
 /// many separate downloads one video needs, which is what makes the progress bar honest.
@@ -285,7 +311,7 @@ fn collect_stderr(
     std::thread::spawn(move || {
         let mut errors = Errors::default();
         if let Some(se) = stderr {
-            for line in BufReader::new(se).lines().map_while(Result::ok) {
+            for line in lines_lossy(se) {
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -414,11 +440,12 @@ pub fn run_session(job: Job, cfg: Cfg, ctl: Arc<Control>, session: u64, tx: Send
                     s.spawn(|| worker(&queue, &cfg, &ctl, &out));
                 }
             });
-            // Every worker has stopped, so anything still half-written in the fragment folder
-            // belongs to nothing and can go.
-            let swept = sweep_partials(&cfg.dir);
+            // Half-written files are *kept*: yt-dlp resumes a `.part` in place, and deleting
+            // them meant a cancel at 95% cost the whole file. Only ones too old to belong to a
+            // retry anybody would still make are cleared out.
+            let swept = sweep_stale_partials(&cfg.dir, PARTIAL_TTL, SystemTime::now());
             if swept > 0 {
-                logfile::line(&format!("session {session}: removed {swept} partial file(s)"));
+                logfile::line(&format!("session {session}: removed {swept} stale partial file(s)"));
             }
             logfile::line(&format!("session {session}: download session finished"));
             out.send(Msg::Finished);
@@ -453,7 +480,7 @@ fn fetch_items(url: &str, cfg: &Cfg, ctl: &Control) -> Result<(Option<String>, V
     let mut playlist: Option<String> = None;
 
     if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in lines_lossy(stdout) {
             let Some(rest) = line.strip_prefix("ITEM\t") else { continue };
             let mut f = rest.splitn(4, '\t');
             let id = f.next().unwrap_or("").to_string();
@@ -481,6 +508,7 @@ fn fetch_items(url: &str, cfg: &Cfg, ctl: &Control) -> Result<(Option<String>, V
                 pos: 0,
                 pad: 0,
                 note: String::new(),
+                dir: None,
             });
         }
     }
@@ -731,7 +759,7 @@ fn download_many(batch: &[Entry], cfg: &Cfg, ctl: &Control, out: &Chan) -> Vec<(
     let mut last_sent = Instant::now() - Duration::from_secs(1);
 
     if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in lines_lossy(stdout) {
             if let Some(id) = line.strip_prefix("AFTER|") {
                 if let Some(&idx) = by_id.get(id.trim()) {
                     finished.insert(idx);
@@ -886,26 +914,46 @@ pub fn partials_dir(root: &std::path::Path, create: bool) -> Option<PathBuf> {
     Some(dir)
 }
 
-/// Delete half-written files left in the fragment folder. Only called once every job in the
-/// session has stopped, so a live download can never lose its own fragments.
-fn sweep_partials(root: &std::path::Path) -> usize {
-    let Some(dir) = partials_dir(root, false) else {
-        return 0;
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+/// How long a half-written file waits for the retry that would resume it.
+const PARTIAL_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Delete half-written files too old to be worth resuming. Called once every job in the session
+/// has stopped, so a live download can never lose its own fragments.
+fn sweep_stale_partials(root: &std::path::Path, ttl: Duration, now: SystemTime) -> usize {
+    match partials_dir(root, false) {
+        Some(dir) => sweep_dir(&dir, ttl, now),
+        None => 0,
+    }
+}
+
+/// `-P temp:` mirrors the output folder inside the fragment folder, so partials can sit a level
+/// or two down; walk the whole thing rather than the top level only.
+fn sweep_dir(dir: &std::path::Path, ttl: Duration, now: SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     let mut removed = 0;
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_partial(&name) && std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
+        let path = entry.path();
+        if path.is_dir() {
+            removed += sweep_dir(&path, ttl, now);
+            // Nothing resumable left in it, so the mirror itself is nobody's.
+            let _ = std::fs::remove_dir(&path);
             continue;
         }
-        // `-P temp:` mirrors the output folder inside the temp folder and leaves it behind
-        // once the file is moved; an empty directory there is nobody's.
-        if entry.path().is_dir() {
-            let _ = empty_tree(&entry.path());
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_partial(&name) {
+            continue;
+        }
+        // No timestamp is not evidence of age: leave it alone rather than throw away a file
+        // that might be the only copy of somebody's hour.
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|at| now.duration_since(at).map(|age| age > ttl).unwrap_or(false))
+            .unwrap_or(false);
+        if stale && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
         }
     }
     removed
@@ -921,6 +969,7 @@ fn is_partial(name: &str) -> bool {
 }
 
 /// Remove a directory tree if it holds no files, bottom up. Returns whether it went.
+#[cfg(test)]
 fn empty_tree(dir: &std::path::Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
@@ -974,7 +1023,9 @@ fn fast_engine<'a>(cfg: &'a Cfg, entry: &Entry) -> Result<&'a PathBuf, &'static 
         return Err("subtitles");
     }
     if !matches!(cfg.limit, RateLimit::Off) {
-        return Err("the speed limit");
+        // Reads as a sentence in the row ("yt-dlp · a rate limit is set"), because a bare
+        // "the speed limit" read as though yt-dlp had applied one.
+        return Err("a rate limit is set");
     }
     if cfg.cookies == crate::settings::Browser::Firefox {
         // The fast engine reads cookies straight from a Chromium profile; its Firefox path
@@ -1032,7 +1083,7 @@ fn download_grab(
 ) -> Result<Outcome, String> {
     let (idx, id) = (entry.idx, entry.id.as_str());
     let url = format!("https://www.youtube.com/watch?v={id}");
-    let dir = target_dir(&cfg.dir, entry.playlist.as_deref());
+    let dir = dest_dir(entry, cfg);
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let temp = dir.join(format!(".fast-{idx}"));
     let _ = std::fs::remove_dir_all(&temp);
@@ -1075,7 +1126,7 @@ fn download_grab(
     }
     let _drain = child.stdout.take().map(|stdout| {
         std::thread::spawn(move || {
-            for _ in BufReader::new(stdout).lines().map_while(Result::ok) {}
+            for _ in lines_lossy(stdout) {}
         })
     });
     let err_thread = collect_stderr(child.stderr.take(), format!("{id} {pid} (fast)"), None);
@@ -1210,7 +1261,7 @@ fn embed_tags(
 
 fn download_one(entry: &Entry, cfg: &Cfg, ctl: &Control, out: &Chan) -> Result<Outcome, String> {
     let (idx, id) = (entry.idx, entry.id.as_str());
-    let dir = target_dir(&cfg.dir, entry.playlist.as_deref());
+    let dir = dest_dir(entry, cfg);
     let name = if entry.playlist.is_some() {
         format!("{:0width$} - %(title)s.%(ext)s", entry.pos, width = entry.pad.max(2))
     } else {
@@ -1253,7 +1304,7 @@ fn download_one(entry: &Entry, cfg: &Cfg, ctl: &Control, out: &Chan) -> Result<O
     let mut last_sent = Instant::now() - Duration::from_secs(1);
 
     if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in lines_lossy(stdout) {
             if let Some(rest) = line.strip_prefix("PROG|") {
                 let mut parts = rest.split('|');
                 let _vid = parts.next().unwrap_or("");
@@ -1375,6 +1426,7 @@ mod tests {
             pos: 0,
             pad: 0,
             note: String::new(),
+            dir: None,
         }
     }
 
@@ -1386,6 +1438,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         false
+    }
+
+    /// A folder picked for a watch is used exactly as picked; everything else nests under the
+    /// playlist folder the way a plain playlist download does.
+    #[test]
+    fn a_watch_folder_is_used_as_picked() {
+        let cfg = cfg_for_tests();
+        let mut entry = entry_at(1, Some("Mix"), false);
+        assert_eq!(dest_dir(&entry, &cfg), cfg.dir.join("Mix"));
+        entry.dir = Some(PathBuf::from("/music/chill"));
+        assert_eq!(dest_dir(&entry, &cfg), PathBuf::from("/music/chill"));
+        // A single video keeps landing straight in the session folder.
+        let single = entry_at(1, None, false);
+        assert_eq!(dest_dir(&single, &cfg), cfg.dir);
     }
 
     #[test]
@@ -1669,7 +1735,7 @@ mod tests {
         assert_eq!(fast_engine(&cfg, &long), Err("subtitles"));
         cfg.subtitles = false;
         cfg.limit = RateLimit::M5;
-        assert_eq!(fast_engine(&cfg, &long), Err("the speed limit"));
+        assert_eq!(fast_engine(&cfg, &long), Err("a rate limit is set"));
         cfg.limit = RateLimit::Off;
         cfg.engine = Engine::YtDlp;
         assert!(fast_engine(&cfg, &long).is_err());
@@ -1764,6 +1830,7 @@ mod tests {
             pad: 2,
             secs: 1000,
             force,
+            dir: None,
         }
     }
 
@@ -1792,6 +1859,34 @@ mod tests {
         assert!(!empty_tree(&dir), "a tree with a file must not go");
         assert!(kept.is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cancel used to delete every `.part` in the folder, so the retry started from zero and
+    /// the "resumes if you retry" line on the card was a lie. Fresh fragments must survive; only
+    /// ones far too old to belong to a retry anybody would make are cleared.
+    #[test]
+    fn fresh_partials_are_kept_for_resume_and_stale_ones_go() {
+        let root = std::env::temp_dir().join(format!("ytgrab-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mirror = root.join(".ytgrab-tmp").join("Playlist");
+        std::fs::create_dir_all(&mirror).unwrap();
+        let part = mirror.join("05 - Song.mp4.part");
+        std::fs::write(&part, b"half").unwrap();
+        let whole = mirror.join("06 - Other.mp4");
+        std::fs::write(&whole, b"whole").unwrap();
+
+        // A day old is worth resuming: nothing is deleted on a normal session end.
+        let swept = sweep_stale_partials(&root, PARTIAL_TTL, SystemTime::now());
+        assert_eq!(swept, 0, "a fresh fragment must survive the session");
+        assert!(part.is_file(), "the retry has to find its .part");
+
+        // A week and a bit later nothing can own it any more.
+        let later = SystemTime::now() + PARTIAL_TTL + Duration::from_secs(3_600);
+        let swept = sweep_stale_partials(&root, PARTIAL_TTL, later);
+        assert_eq!(swept, 1, "one stale fragment goes");
+        assert!(!part.exists());
+        assert!(whole.is_file(), "a finished file is never a fragment");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
