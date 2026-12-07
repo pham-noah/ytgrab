@@ -447,6 +447,10 @@ pub fn run_session(job: Job, cfg: Cfg, ctl: Arc<Control>, session: u64, tx: Send
             if swept > 0 {
                 logfile::line(&format!("session {session}: removed {swept} stale partial file(s)"));
             }
+            let fast = sweep_fast_partials(&cfg.dir, PARTIAL_TTL, SystemTime::now());
+            if fast > 0 {
+                logfile::line(&format!("session {session}: removed {fast} stale fast-engine folder(s)"));
+            }
             logfile::line(&format!("session {session}: download session finished"));
             out.send(Msg::Finished);
         }
@@ -926,6 +930,51 @@ fn sweep_stale_partials(root: &std::path::Path, ttl: Duration, now: SystemTime) 
     }
 }
 
+/// The fast engine writes into a `.fast-<id>` folder inside the download dir, and keeping that
+/// folder is what lets a retry resume from its `.part`. Nothing else owns those folders —
+/// `grab::place` only runs in the same invocation — so a folder whose newest file has not moved
+/// for a TTL is nobody's, `.part` or not.
+fn sweep_fast_partials(root: &std::path::Path, ttl: Duration, now: SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || !entry.file_name().to_string_lossy().starts_with(".fast-") {
+            continue;
+        }
+        // No timestamp, or one from the future (a clock that moved), counts as fresh: never throw
+        // away a partial because the filesystem was quiet about its age.
+        let fresh = newest_mtime(&path)
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|age| age <= ttl);
+        if !fresh && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// The newest modification time anywhere under `dir`, or `None` when it holds no files.
+fn newest_mtime(dir: &std::path::Path) -> Option<SystemTime> {
+    let mut newest: Option<SystemTime> = None;
+    let mut any = false;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        any = true;
+        let path = entry.path();
+        let at = if path.is_dir() {
+            newest_mtime(&path)
+        } else {
+            entry.metadata().ok().and_then(|m| m.modified().ok())
+        };
+        if let Some(at) = at {
+            newest = Some(newest.map_or(at, |n| n.max(at)));
+        }
+    }
+    any.then_some(newest).flatten()
+}
+
 /// `-P temp:` mirrors the output folder inside the fragment folder, so partials can sit a level
 /// or two down; walk the whole thing rather than the top level only.
 fn sweep_dir(dir: &std::path::Path, ttl: Duration, now: SystemTime) -> usize {
@@ -1085,9 +1134,19 @@ fn download_grab(
     let url = format!("https://www.youtube.com/watch?v={id}");
     let dir = dest_dir(entry, cfg);
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    let temp = dir.join(format!(".fast-{idx}"));
-    let _ = std::fs::remove_dir_all(&temp);
+    let temp = dir.join(format!(".fast-{id}"));
+    // Keyed by video id, not row index, and deliberately **not** wiped: the engine resumes a
+    // `.part` it finds next to its output (ytgrab-rs `download.rs` asks `metadata().len()` before
+    // the first range request), so cancelling at 90% costs 10% instead of the whole file. A folder
+    // per video also can't collide the way `.fast-<idx>` could after a re-numbered playlist.
     std::fs::create_dir_all(&temp).map_err(|e| format!("could not create {}: {e}", temp.display()))?;
+    let leftover = dir_bytes(&temp);
+    if leftover > 0 {
+        logfile::line(&format!(
+            "{id}: resuming {} left by the last attempt",
+            human_bytes(leftover)
+        ));
+    }
 
     let mp4 = cfg.format == crate::settings::Format::Mp4;
     let plan = crate::grab::plan(grab, &url, cfg.quality, mp4);
@@ -1166,7 +1225,8 @@ fn download_grab(
     let status = status.unwrap_or_default();
 
     if !status.success() {
-        let _ = std::fs::remove_dir_all(&temp);
+        // Keep whatever the engine wrote: its `.part` is exactly what the next attempt resumes
+        // from. Anything nobody retries is swept by TTL at the end of a session.
         if ctl.cancelled() {
             return Err("cancelled".into());
         }
@@ -1886,6 +1946,37 @@ mod tests {
         assert_eq!(swept, 1, "one stale fragment goes");
         assert!(!part.exists());
         assert!(whole.is_file(), "a finished file is never a fragment");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The fast engine's folder is what makes its retry resume, so it must survive a session and
+    /// age out on its own TTL — including folders that hold no `.part` (the engine names its
+    /// output differently, and a finished stream plus a missing one is still nobody's).
+    #[test]
+    fn fast_folders_survive_a_session_and_age_out_by_ttl() {
+        let root = std::env::temp_dir().join(format!("ytgrab-fast-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".fast-dQw4w9WgXcQ")).unwrap();
+        std::fs::create_dir_all(root.join("Playlist")).unwrap();
+        let part = root.join(".fast-dQw4w9WgXcQ").join("Song.f137.mp4.part");
+        std::fs::write(&part, b"half").unwrap();
+        let playlist_file = root.join("Playlist").join("Song.mp4");
+        std::fs::write(&playlist_file, b"whole").unwrap();
+
+        assert_eq!(
+            sweep_fast_partials(&root, PARTIAL_TTL, SystemTime::now()),
+            0,
+            "a fresh folder is a retry waiting to happen"
+        );
+        assert!(part.is_file());
+
+        let later = SystemTime::now() + PARTIAL_TTL + Duration::from_secs(3_600);
+        assert_eq!(sweep_fast_partials(&root, PARTIAL_TTL, later), 1);
+        assert!(!root.join(".fast-dQw4w9WgXcQ").exists());
+        assert!(
+            playlist_file.is_file(),
+            "only `.fast-*` folders are the engine's to lose"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

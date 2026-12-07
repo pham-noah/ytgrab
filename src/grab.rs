@@ -186,11 +186,18 @@ pub fn place(temp: &Path, dir: &Path, name: Option<String>) -> std::io::Result<P
     let mut found = None;
     for entry in std::fs::read_dir(temp)? {
         let path = entry?.path();
-        let is_part = path
+        // The engine leaves three kinds of junk next to its output: `.part` fragments, one
+        // `.lock` per stream, and `.part.segN` slices of a segmented download. None of them is
+        // the file; picking one (read_dir order is arbitrary) would move a 0-byte lock into the
+        // download folder and call it done.
+        let is_junk = path
             .file_name()
-            .map(|n| n.to_string_lossy().contains(".part"))
+            .map(|n| {
+                let n = n.to_string_lossy();
+                n.contains(".part") || n.ends_with(".lock")
+            })
             .unwrap_or(false);
-        if path.is_file() && !is_part {
+        if path.is_file() && !is_junk {
             found = Some(path);
             break;
         }
@@ -270,6 +277,9 @@ ID     EXT   RESOLUTION    FPS        SIZE         TBR  VCODEC         ACODEC
         std::fs::create_dir_all(&temp).unwrap();
         std::fs::write(temp.join("Some Talk.mp4"), b"x").unwrap();
         std::fs::write(temp.join("Some Talk.f137.mp4.part"), b"y").unwrap();
+        // A cancelled segmented run leaves these two behind; neither is the download.
+        std::fs::write(temp.join("Some Talk.f137.mp4.lock"), b"").unwrap();
+        std::fs::write(temp.join("Some Talk.f137.mp4.part.seg0"), b"z").unwrap();
         let dir = root.clone();
         let placed = place(&temp, &dir, Some("007".into())).unwrap();
         assert_eq!(placed.file_name().unwrap(), "007 - Some Talk.mp4");
