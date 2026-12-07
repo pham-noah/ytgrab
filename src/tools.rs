@@ -169,8 +169,9 @@ pub struct Found {
     pub ytdlp: Option<PathBuf>,
     pub ffmpeg: Option<PathBuf>,
     pub deno: Option<PathBuf>,
-    /// The optional fast engine (github.com/fitzypopper/ytgrab-rs). It ships no Windows or
-    /// macOS build, so it is never downloaded here — presence is whatever the user installed.
+    /// The optional fast engine (github.com/fitzypopper/ytgrab-rs). Upstream publishes only a
+    /// Linux tarball, so the Windows build is re-hosted on our own release and fetched on
+    /// request by `install_fast`; presence is whatever sits in the bin folder or on PATH.
     pub grab: Option<PathBuf>,
 }
 
@@ -592,6 +593,85 @@ pub fn install(tool: Tool, progress: &dyn Fn(f32)) -> Result<(), String> {
     smoke_test(tool, &dest)
 }
 
+// ───────────────────────────── the optional fast engine ─────────────────────────────
+
+/// Where the re-hosted fast engine lives. A fixed tag, never `latest`: if a new app release
+/// carried no such asset, a `latest/download` URL would quietly 404 and the button would fail
+/// for no visible reason.
+const FAST_TAG: &str = "https://github.com/pham-noah/ytgrab/releases/download/fast-engine";
+const FAST_ASSET: &str = "ytgrab-fast-x64.exe";
+
+/// Upstream commit the re-hosted binary was built from (fitzypopper/ytgrab-rs, MIT). Shown in
+/// the log and the README so the provenance is checkable rather than assumed.
+pub const FAST_VERSION: &str = "0.2.1";
+
+/// True where a binary is actually published: upstream has no Windows or macOS build, and this
+/// machine can only cross-check what it built itself.
+pub fn fast_available() -> bool {
+    cfg!(all(windows, target_arch = "x86_64"))
+}
+
+/// The `ytgrab.exe` name the engine has to carry to be found — the same file `find_grab` looks
+/// for, in the same folder the managed yt-dlp lives in.
+fn fast_exe() -> &'static str {
+    if cfg!(windows) {
+        "ytgrab.exe"
+    } else {
+        "ytgrab"
+    }
+}
+
+fn fast_src() -> Result<Src, String> {
+    if !fast_available() {
+        return Err(format!("No prebuilt fast engine for {OS}/{ARCH}"));
+    }
+    Ok(Src {
+        url: format!("{FAST_TAG}/{FAST_ASSET}"),
+        pack: Pack::Raw,
+        sums: Sums::Lines {
+            url: format!("{FAST_TAG}/SHA256SUMS"),
+            file: FAST_ASSET.to_string(),
+        },
+    })
+}
+
+/// Fetch the fast engine into the managed bin folder. Same gate as every other tool: the bytes
+/// are checked against the published sha256 before anything is written, and the binary has to
+/// answer `--version` afterwards — a file that lands but cannot run is a failed install.
+pub fn install_fast(progress: &dyn Fn(f32)) -> Result<(), String> {
+    let src = fast_src()?;
+    let dest = bin_dir().join(fast_exe());
+    logfile::line(&format!("install: fast engine {FAST_VERSION} from {}", src.url));
+    let bytes = download(&src.url, progress)?;
+    verify(&src.sums, &bytes)?;
+    logfile::line("install: fast engine checksum ok");
+    write_executable(&dest, &mut Cursor::new(bytes)).map_err(|e| {
+        // Windows will not let a running binary be replaced, and the engine *is* running while a
+        // fast download is in flight — so say what to do instead of "os error 5".
+        if e.contains("os error 5") {
+            format!("the engine is in use — stop the running download and try again ({e})")
+        } else {
+            e
+        }
+    })?;
+    let out = command(Some(&dest))
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("fast engine installed but will not run: {e}"))?;
+    let first = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .chain(String::from_utf8_lossy(&out.stderr).lines())
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !out.status.success() {
+        return Err(format!("fast engine installed but exited with {}", out.status));
+    }
+    logfile::line(&format!("install: fast engine → {first}"));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +730,40 @@ f5389d3698ecde4ef06f4e6b1ce0294fe9ac1396228c8990b8d3416d6d177a7d  yt-dlp.exe
             let src = source(t).expect("this platform is supported");
             assert!(src.url.starts_with("https://"), "{} over plain http", t.label());
         }
+    }
+
+    /// Network: the fast engine's real URL, hash and smoke test, into the real bin folder. Run
+    /// with `cargo test -- --ignored fast_engine`, never in CI — it moves 12 MB and replaces the
+    /// engine any hand-installed copy would occupy.
+    #[test]
+    #[ignore = "downloads 12 MB from the fast-engine release"]
+    fn the_fast_engine_downloads_verifies_and_runs() {
+        if !fast_available() {
+            return;
+        }
+        install_fast(&|_| {}).expect("install");
+        assert!(find_grab().is_some(), "find_grab must see what install_fast wrote");
+    }
+
+    #[test]
+    fn the_fast_engine_is_pinned_https_and_checksummed() {
+        if !fast_available() {
+            return; // nothing is published for this platform
+        }
+        let src = fast_src().expect("windows x64 has a fast engine");
+        assert_eq!(src.url, format!("{FAST_TAG}/{FAST_ASSET}"));
+        assert!(src.url.starts_with("https://"), "over plain http: {}", src.url);
+        // A `latest` URL would break the day a release ships without the asset.
+        assert!(!src.url.contains("/latest"), "a pinned tag, not latest: {}", src.url);
+        match src.sums {
+            Sums::Lines { url, file } => {
+                assert!(url.ends_with("/SHA256SUMS"), "{url}");
+                assert_eq!(file, FAST_ASSET);
+            }
+            _ => panic!("the fast engine must carry a checksum"),
+        }
+        // `find_grab` only looks for this name, in the bin folder install writes to.
+        assert_eq!(fast_exe(), "ytgrab.exe");
     }
 
     #[test]

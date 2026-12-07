@@ -218,6 +218,13 @@ enum ToolMsg {
     UpdateFailed(String),
 }
 
+/// The optional fast engine is a convenience download from our own release, not one of the
+/// required tools, so it reports through its own message instead of the setup screen's state.
+enum FastMsg {
+    Progress(f32),
+    Done(Result<(), String>),
+}
+
 #[derive(Default, Clone, Copy)]
 struct Stats {
     total: usize,
@@ -269,6 +276,9 @@ struct Downloader {
     saver: settings::Saver,
     /// Newer yt-dlp version found by the launch-time check, shown on the update chip.
     outdated: Option<String>,
+    /// Progress of the optional fast-engine download (0..1), while it is being fetched from our
+    /// own release. `None` when nothing is in flight.
+    grab_install: Option<f32>,
     /// Where each finished video landed, by video id. The engine only knows it at the end, and
     /// "Open folder" needs the file, not the folder it might be in.
     saved: HashMap<String, PathBuf>,
@@ -360,6 +370,7 @@ impl Downloader {
             session_dir: settings.out_dir.clone(),
             saver: settings::Saver::new(),
             outdated: None,
+            grab_install: None,
             saved: HashMap::new(),
             settings,
             show_advanced: false,
@@ -1059,6 +1070,49 @@ impl Downloader {
             }
             ToolMsg::UpdateFailed(line) => {
                 logfile::line(&format!("update: failed ({line})"));
+            }
+        }
+    }
+
+    /// Fetch the optional fast engine into the managed bin folder. It is the one download that
+    /// is a convenience rather than a requirement, so it never takes the screen over: its own
+    /// chip carries the percentage, and the log keeps the record.
+    fn run_get_fast(&mut self, cx: &mut Context<Self>) {
+        if self.grab_install.is_some() || self.tools.grab.is_some() {
+            return;
+        }
+        self.grab_install = Some(0.0);
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            let last = std::cell::Cell::new(-1.0f32);
+            let report = |p: f32| {
+                if p - last.get() >= 0.01 || p >= 1.0 {
+                    last.set(p);
+                    let _ = tx.send_blocking(FastMsg::Progress(p));
+                }
+            };
+            let done = tools::install_fast(&report);
+            let _ = tx.send_blocking(FastMsg::Done(done));
+        });
+        Self::pump(cx, rx, Self::on_fast_msg);
+        cx.notify();
+    }
+
+    fn on_fast_msg(&mut self, msg: FastMsg, cx: &mut Context<Self>) {
+        match msg {
+            FastMsg::Progress(p) => self.grab_install = Some(p),
+            FastMsg::Done(done) => {
+                self.grab_install = None;
+                match done {
+                    Ok(()) => {
+                        // Re-detect rather than assume: the row disappears only if the binary
+                        // really is where `find_grab` looks.
+                        self.tools = tools::detect();
+                        self.status = format!("Fast engine {} ready.", tools::FAST_VERSION);
+                    }
+                    Err(e) => self.status = format!("Fast engine: {e}"),
+                }
+                cx.notify();
             }
         }
     }
@@ -1867,7 +1921,11 @@ fn seg(id: (&'static str, usize), label: &str, active: bool) -> Stateful<Div> {
 /// choice: a selection that cannot run is the thing worth saying.
 fn engine_hint(engine: Engine, grab_missing: bool) -> &'static str {
     if grab_missing {
-        return "Fast engine not found — put ytgrab in %APPDATA\\ytgrab\\bin";
+        return if tools::fast_available() {
+            "Optional: press Download to fetch it"
+        } else {
+            "Not available for this system"
+        };
     }
     match engine {
         Engine::Auto => "yt-dlp only where it is needed",
@@ -2941,12 +2999,12 @@ impl Downloader {
                                 cx.listener(|this, _, _, _| util::reveal(&this.settings.out_dir)),
                             )),
                     )
-                    .when(grab_missing, |d| {
+                    .when(grab_missing && tools::fast_available(), |d| {
                         d.child(
                             div()
                                 .text_xs()
                                 .text_color(rgb(pal().yellow))
-                                .child("Fast engine not found — see Settings"),
+                                .child("Fast engine: optional, available in Settings"),
                         )
                     }),
             );
@@ -3032,6 +3090,22 @@ impl Downloader {
             download.push(setting_row("Quality", "Tallest video to fetch", quality));
         }
         download.push(setting_row("Engine", hint, engine));
+        // The fast engine is the app's own download now: upstream publishes no Windows build, so
+        // it comes from our release. The row exists only while it is missing.
+        if grab_missing && tools::fast_available() {
+            let control = match self.grab_install {
+                // The percentage on an active chip is the whole message; the ⧗ glyph is not in
+                // the bundled font and came out as a box.
+                Some(p) => chip(("grab", 0), &format!("{:.0}%", p * 100.0), true),
+                None => chip(("grab", 0), "Download", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.run_get_fast(cx))),
+            };
+            download.push(setting_row(
+                "Fast engine",
+                "Optional, ~12 MB: 2–3× faster on the videos it can take",
+                vec![control],
+            ));
+        }
         download.push(setting_row("Parallel", "Downloads running at once", parallel));
         download.push(setting_row("Speed limit", "Cap applies to each download", limit));
         download.push(setting_row("Skip downloaded", "Remember what was already fetched", archive));
@@ -4711,6 +4785,7 @@ mod tests {
         assert!(engine_hint(Engine::YtDlp, false).contains("command line"));
         assert!(engine_hint(Engine::Auto, false).contains("needed"));
         // A missing fast engine is the more important fact, whatever is selected.
-        assert!(engine_hint(Engine::Auto, true).contains("not found"));
+        let missing = engine_hint(Engine::Auto, true);
+        assert!(missing.contains("Download") || missing.contains("Not available"), "{missing}");
     }
 }
