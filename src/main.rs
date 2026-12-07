@@ -1,4 +1,7 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// No console window, in any build: this is a windowed app, so the only place a terminal used to
+// come from was the dev profile. `test` keeps the console, because the test harness prints its
+// results there and a GUI-subsystem test binary would silently swallow them.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod anim;
 mod engine;
