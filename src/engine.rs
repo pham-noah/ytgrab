@@ -1058,29 +1058,40 @@ fn fast_engine<'a>(cfg: &'a Cfg, entry: &Entry) -> Result<&'a PathBuf, &'static 
     if cfg.engine == Engine::YtDlp {
         return Err("picked in More options");
     }
-    if cfg.format.container().is_none() {
-        return Err("audio extraction");
+    let audio = cfg.format.container().is_none();
+    if audio && cfg.engine != Engine::Fast {
+        // The engine extracts audio itself, but ffmpeg runs at a fixed 192k CBR against yt-dlp's
+        // V0 — measured at 265k on a 3:33 music track, 5.1 MB against 7.0 MB. That is a
+        // quality-for-speed trade, so it is what explicitly picking Fast means and nothing else.
+        return Err("audio at 265k");
     }
-    if cfg.format != crate::settings::Format::Mp4 {
+    if !audio && cfg.format != crate::settings::Format::Mp4 {
         // The engine has no --merge-output-format: asking for MKV would silently give .mp4.
         return Err("MKV output");
     }
     if !matches!(cfg.sponsorblock, SponsorBlock::Off) {
         return Err("SponsorBlock");
     }
-    if cfg.subtitles {
-        return Err("subtitles");
+    if cfg.subtitles && cfg.engine != Engine::Fast {
+        // The engine writes `.srt` sidecars and cannot embed them (no --embed-subs), so subtitles
+        // stay on yt-dlp unless speed is what was asked for.
+        return Err("subtitles embedded");
+    }
+    if cfg.subtitles && audio {
+        // In audio mode the engine muxes the track and never writes the subtitle tracks it
+        // downloaded — asking for both would deliver half of what was asked for.
+        return Err("subtitles with audio");
     }
     if !matches!(cfg.limit, RateLimit::Off) {
         // Reads as a sentence in the row ("yt-dlp · a rate limit is set"), because a bare
         // "the speed limit" read as though yt-dlp had applied one.
         return Err("a rate limit is set");
     }
-    if cfg.cookies == crate::settings::Browser::Firefox {
-        // The fast engine reads cookies straight from a Chromium profile; its Firefox path
-        // looks in a directory that does not exist on Windows, so it would fail on every video.
-        return Err("cookies from Firefox");
-    }
+    // Firefox cookies used to be vetoed here: the engine looked in `~/.mozilla/firefox`, a Linux
+    // path, on every platform. Our 0.2.2 rebuild resolves %APPDATA% on Windows and trims the jar to
+    // the YouTube hosts with a 512-byte value cap — without that trim the player request is
+    // answered `HTTP 413 Payload Too Large`. An engine older than 0.2.2 fails here and the row
+    // falls back to yt-dlp, which is where it was before.
     if cfg.engine == Engine::Auto {
         // Below this the engine's advantage is smaller than its own overhead, measured on a
         // 4.5 MB clip where it took 10.1 s against yt-dlp's 6.4 s.
@@ -1149,19 +1160,39 @@ fn download_grab(
     }
 
     let mp4 = cfg.format == crate::settings::Format::Mp4;
-    let plan = crate::grab::plan(grab, &url, cfg.quality, mp4);
+    let audio = cfg.format.container().is_none();
+    // Only a video download has two halves to pin. Asked to extract audio, the engine picks the
+    // best audio stream by itself; a pinned `video+audio` pair would fetch a video to throw away.
+    let plan = if audio {
+        None
+    } else {
+        crate::grab::plan(grab, &url, cfg.quality, mp4)
+    };
     let selector = plan
         .as_ref()
         .map(|p| p.ids())
         .unwrap_or_else(|| crate::grab::selector(cfg.quality));
     let expected = plan.as_ref().map(|p| p.total());
     let mut cmd = tools::command(Some(grab));
-    cmd.current_dir(&temp)
-        .arg("-f")
-        .arg(&selector)
-        .arg("-o")
+    cmd.current_dir(&temp);
+    if audio {
+        cmd.args(["-x", "--audio-format", "mp3"]);
+    } else {
+        cmd.arg("-f").arg(&selector);
+    }
+    cmd.arg("-o")
         .arg("%(title)s.%(ext)s")
         .args(["--fragments", "8", "--no-playlist"]);
+    if cfg.subtitles && !audio {
+        // Sidecar files, not embedded tracks: the engine has no --embed-subs, and `place` moves
+        // them next to the video with the same name.
+        cmd.args([
+            "--write-subs",
+            "--write-auto-subs",
+            "--sub-lang",
+            cfg.sub_langs.engine_arg(),
+        ]);
+    }
     if let Some(archive) = &cfg.archive {
         if !entry.force {
             cmd.arg("--download-archive").arg(archive);
@@ -1268,10 +1299,19 @@ fn download_grab(
                 false
             };
             out.send(Msg::Saved { idx, path: path.clone() });
-            out.send(Msg::Note(
-                idx,
-                if tagged { "fast engine · tagged" } else { "fast engine" }.into(),
-            ));
+            // What actually came out of this row: an extraction says its bitrate, because 192k is
+            // the one thing the fast audio path gives up against yt-dlp's V0.
+            let mut note = String::from("fast engine");
+            if audio {
+                note.push_str(" · 192k");
+            }
+            if cfg.subtitles && !audio {
+                note.push_str(" · subs as .srt");
+            }
+            if tagged {
+                note.push_str(" · tagged");
+            }
+            out.send(Msg::Note(idx, note));
             logfile::line(&format!(
                 "{id}: fast engine wrote {} in {:.1}s",
                 path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -1294,7 +1334,16 @@ fn embed_tags(
     thumb: Option<&std::path::Path>,
     ffmpeg: &std::path::Path,
 ) -> Result<(), String> {
-    let tmp = path.with_extension("tagged.mp4");
+    // mp3 carries artwork as an ID3 APIC frame rather than a video stream, so the output keeps the
+    // file's own extension and the cover is re-encoded to mjpeg — a `-c copy` of the jpg into an
+    // mp3 container is a stream no player will read.
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp4")
+        .to_string();
+    let audio_only = matches!(ext.as_str(), "mp3" | "m4a" | "opus" | "ogg" | "flac");
+    let tmp = path.with_extension(format!("tagged.{ext}"));
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-y", "-loglevel", "error", "-i"]).arg(path);
     if let Some(thumb) = thumb {
@@ -1302,8 +1351,12 @@ fn embed_tags(
     }
     cmd.args(["-map", "0"]);
     if thumb.is_some() {
-        // The cover becomes video stream 1, flagged as artwork; the video itself is stream 0.
-        cmd.args(["-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic"]);
+        // The cover becomes stream 1, flagged as artwork; the video itself is stream 0.
+        cmd.args(["-map", "1", "-c", "copy"]);
+        if audio_only {
+            cmd.args(["-c:v", "mjpeg", "-id3v2_version", "3"]);
+        }
+        cmd.args(["-disposition:v:1", "attached_pic"]);
     } else {
         cmd.args(["-c", "copy"]);
     }
@@ -1790,10 +1843,26 @@ mod tests {
         assert!(fast_engine(&cfg, &long).is_ok());
         // …but not on a short one, where it is measurably slower than yt-dlp.
         assert_eq!(fast_engine(&cfg, &short), Err("short video"));
-        // yt-dlp-only features veto it.
+        // yt-dlp-only features veto it, except where Fast trades the feature for speed.
         cfg.subtitles = true;
-        assert_eq!(fast_engine(&cfg, &long), Err("subtitles"));
+        assert_eq!(fast_engine(&cfg, &long), Err("subtitles embedded"));
+        cfg.engine = Engine::Fast;
+        assert!(fast_engine(&cfg, &long).is_ok(), "Fast writes subtitles as sidecars");
+        // …except with audio, where the engine downloads the subtitle and then never writes it.
+        cfg.format = crate::settings::Format::Mp3;
+        assert_eq!(fast_engine(&cfg, &long), Err("subtitles with audio"));
+        cfg.format = crate::settings::Format::Mp4;
+        cfg.engine = Engine::Auto;
         cfg.subtitles = false;
+        // Music: the engine extracts at a fixed 192k against yt-dlp's V0 (265k on a real track),
+        // so Auto leaves audio to yt-dlp…
+        cfg.format = crate::settings::Format::Mp3;
+        assert_eq!(fast_engine(&cfg, &long), Err("audio at 265k"));
+        // …and Fast spends that quality for the speed, which is what picking it means.
+        cfg.engine = Engine::Fast;
+        assert!(fast_engine(&cfg, &long).is_ok(), "Fast extracts audio itself");
+        cfg.engine = Engine::Auto;
+        cfg.format = crate::settings::Format::Mp4;
         cfg.limit = RateLimit::M5;
         assert_eq!(fast_engine(&cfg, &long), Err("a rate limit is set"));
         cfg.limit = RateLimit::Off;
@@ -2021,7 +2090,120 @@ mod tests {
         let probe = std::process::Command::new(&ffmpeg).arg("-i").arg(&video).output().expect("ffmpeg");
         let info = String::from_utf8_lossy(&probe.stderr);
         assert!(info.contains("attached pic"), "no cover stream: {info}");
+
+        // Same for an mp3: artwork there is an ID3 APIC frame, not a video stream, and the args
+        // that attach it differ (mjpeg, tag version 3) — the video path's `-c copy` would leave a
+        // cover stream no player reads.
+        let track = dir.join("in.mp3");
+        let made = std::process::Command::new(&ffmpeg)
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+            .arg(&track)
+            .status()
+            .expect("ffmpeg");
+        assert!(made.success());
+        embed_tags(&track, "A Track", Some(&cover), &ffmpeg).expect("tagging an mp3 succeeds");
+        let probe = std::process::Command::new(&ffmpeg).arg("-i").arg(&track).output().expect("ffmpeg");
+        let info = String::from_utf8_lossy(&probe.stderr);
+        assert!(info.contains("attached pic"), "no cover on the mp3: {info}");
+        assert!(info.contains("Audio: mp3"), "the audio stream survived: {info}");
+        let meta = std::process::Command::new(&ffmpeg)
+            .args(["-loglevel", "error", "-i"])
+            .arg(&track)
+            .args(["-f", "ffmetadata", "-"])
+            .output()
+            .expect("ffmpeg");
+        let meta = String::from_utf8_lossy(&meta.stdout);
+        assert!(meta.contains("title=A Track"), "mp3 metadata was: {meta}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fast path end to end for what 0.6.0 adds: audio extracted by the engine (`-x`, 192k)
+    /// with artwork still attached afterwards, and subtitles arriving as files beside a video.
+    /// Ignored because it downloads from YouTube and needs the fast engine in the managed bin
+    /// folder.
+    #[test]
+    #[ignore]
+    fn the_fast_engine_extracts_audio_and_brings_the_subtitles_with_it() {
+        use crate::settings::{Engine, Format};
+        let grab = match crate::tools::find_grab() {
+            Some(g) => g,
+            None => return,
+        };
+        let root = std::env::temp_dir().join("ytgrab-fast-audio-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let notes = |dir: &std::path::Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // 1. Audio: the engine extracts the track itself and the row says what it gave up.
+        let dir = root.join("audio");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = cfg_for_tests();
+        cfg.engine = Engine::Fast;
+        cfg.format = Format::Mp3;
+        cfg.dir = dir.clone();
+        let entry = Entry {
+            secs: 213,
+            force: true,
+            ..entry_at(1, None, true)
+        };
+        let entry = Entry {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Never Gonna Give You Up".into(),
+            ..entry
+        };
+        let ctl = Control::default();
+        let (tx, rx) = async_channel::unbounded();
+        let out = Chan { session: 1, tx };
+        download_grab(&entry, &cfg, &grab, &ctl, &out).expect("the fast engine extracts audio");
+        let mut said = Vec::new();
+        while let Ok(env) = rx.try_recv() {
+            if let Msg::Note(_, note) = env.msg {
+                said.push(note);
+            }
+        }
+        assert_eq!(said, ["fast engine · 192k"]);
+        let files = notes(&dir);
+        assert!(files.iter().any(|f| f.ends_with(".mp3")), "{files:?}");
+
+        // 2. Subtitles: the engine writes `.srt` beside the video and `place` brings it along.
+        // 480p keeps the test's download small; the same video as stage 1 is the one that answers
+        // without cookies on this machine.
+        let dir = root.join("video");
+        std::fs::create_dir_all(&dir).unwrap();
+        cfg.format = Format::Mp4;
+        cfg.quality = crate::settings::Quality::P480;
+        cfg.subtitles = true;
+        cfg.dir = dir.clone();
+        let entry = Entry {
+            id: "dQw4w9WgXcQ".into(),
+            secs: 213,
+            ..entry
+        };
+        let (tx, rx) = async_channel::unbounded();
+        let out = Chan { session: 2, tx };
+        download_grab(&entry, &cfg, &grab, &ctl, &out).expect("a video with its subtitle");
+        let mut said = Vec::new();
+        while let Ok(env) = rx.try_recv() {
+            if let Msg::Note(_, note) = env.msg {
+                said.push(note);
+            }
+        }
+        assert_eq!(said, ["fast engine · subs as .srt"]);
+        let files = notes(&dir);
+        let sub = files.iter().find(|f| f.ends_with(".srt"));
+        assert!(sub.is_some(), "the subtitle came along with the video: {files:?}");
+        let sub = dir.join(sub.unwrap());
+        // A real transcript, not an empty stub the engine wrote before giving up.
+        assert!(
+            std::fs::read_to_string(&sub).unwrap().contains("-->"),
+            "{sub:?} has no cue timings"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

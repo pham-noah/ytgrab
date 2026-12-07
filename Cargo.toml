@@ -3,7 +3,7 @@ name = "ytgrab"
 version = "0.5.0"
 edition = "2021"
 description = "A fast, friendly YouTube video and playlist downloader"
-authors = ["Aino"]
+authors = ["Noah Pham"]
 license = "MIT"
 repository = "https://github.com/pham-noah/ytgrab"
 readme = "README.md"
@@ -49,7 +49,7 @@ xattr = { path = "vendor/xattr" }
 # .app/.dmg on macOS, .deb/AppImage on Linux). Output goes to ./dist.
 [package.metadata.packager]
 product-name = "ytgrab"
-identifier = "dev.aino.ytgrab"
+identifier = "dev.noahpham.ytgrab"
 category = "Utility"
 before-packaging-command = "cargo build --release"
 out-dir = "dist"

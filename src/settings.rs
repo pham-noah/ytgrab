@@ -78,6 +78,15 @@ impl SubLang {
             SubLang::All => "all,-live_chat",
         }
     }
+
+    /// The same choice in the fast engine's vocabulary: it matches language codes exactly and
+    /// understands `all`, so yt-dlp's glob syntax would select nothing.
+    pub fn engine_arg(self) -> &'static str {
+        match self {
+            SubLang::English => "en",
+            SubLang::All => "all",
+        }
+    }
 }
 
 impl RateLimit {

@@ -63,13 +63,25 @@ libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libssl-dev`.
   yt-dlp 11.9 s, fast engine 4.3 s. The gap is structural — yt-dlp spends 4.7 s on metadata and
   the JS challenge before its first byte, then pulls one connection at ~11 MB/s; the fast engine
   spends 0.15 s and fetches eight bounded 8 MiB ranges at ~28 MB/s. *Auto* uses the fast engine
-  wherever the job would not lose a capability — it has no `--limit-rate`, no subtitles, no
-  SponsorBlock, no audio extraction and no `--merge-output-format`, and it is skipped for short
-  videos where its own retry costs more than the time it saves. The row under each title says
-  which engine ran and why, e.g. `yt-dlp · the speed limit` or `fast engine · tagged`. A fast
-  download that fails falls back to yt-dlp for that video rather than losing it.
+  wherever the job would not lose a capability — it has no `--limit-rate`, no SponsorBlock and no
+  `--merge-output-format`, it will not embed subtitles (it writes `.srt` beside the file instead),
+  and it is skipped for short videos where its own retry costs more than the time it saves. The row
+  under each title says which engine ran and why, e.g. `yt-dlp · the speed limit` or
+  `fast engine · tagged`. A fast download that fails falls back to yt-dlp for that video rather
+  than losing it.
   `-N 8 --http-chunk-size` is not an alternative: measured at 1.00x, because yt-dlp hands aria2c
   unbounded ranges that googlevideo refuses (126 s for the same file).
+- **Music, fast too:** the engine extracts the audio itself (`-x --audio-format mp3`) at a fixed
+  192k CBR where yt-dlp's default is V0. On a 3:33 track here: fast engine **5 s, 5.1 MB,
+  192,049 bps**; yt-dlp `-x --audio-format mp3 --audio-quality 0` **13 s, 7.0 MB, 264,569 bps**.
+  Because that is a quality-for-speed trade it happens only when *Engine* says **Fast**; *Auto*
+  leaves music to yt-dlp. The row then says `fast engine · 192k`, and the cover art is attached
+  afterwards as an ID3 APIC frame (`-c:v mjpeg -id3v2_version 3`) rather than copied the way a
+  video's poster frame is.
+- **Subtitles on the fast path** are files, not tracks: `--write-subs --write-auto-subs
+  --sub-lang en` gives `Title.en.srt` next to the video and the row says `fast engine · subs as
+  .srt`. Asking for subtitles *and* audio stays on yt-dlp: in audio mode the engine downloads the
+  subtitle and never writes it out, so the pair would deliver half of what was asked.
 - **Tags, on the fast path too:** the fast engine writes no metadata, so when *Embed metadata* is
   on the app appends the title and attaches the cached thumbnail itself — `ffmpeg -c copy`, no
   re-encode, the same result `--embed-metadata --embed-thumbnail` produces. A failure there is
@@ -78,18 +90,25 @@ libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libssl-dev`.
   points (4.5 MB: 10.1 s against 6.4 s; 80.5 MB: 4.3 s against 11.9 s), not a fitted curve — when
   it was re-measured YouTube had started answering the fast engine with "sign in to confirm
   you're not a bot" for three of four test videos while yt-dlp succeeded on all four with the
-  same cookies, so the curve could not be completed honestly. Cookies from Firefox also keep it
-  on yt-dlp: the fast engine reads Chromium profile stores, and its Firefox lookup finds no
-  profile on Windows, so it would fail on every video.
+  same cookies, so the curve could not be completed honestly. Cookies from Firefox used to keep it
+  on yt-dlp — the engine looked for `~/.mozilla/firefox`, a Linux path, on every platform, and on
+  Windows found no profile at all. The 0.2.2 build beside it fixes that lookup, and it also trims
+  the jar to the YouTube hosts with a 512-byte value cap: a real profile carries ~1085 cookies,
+  around a hundred of them `ST-*` blobs of 1–4 KB, and handing all of them over got the player
+  request answered `HTTP 413 Payload Too Large` until they were dropped. Verified here by the log
+  line `Read 1085 cookies from firefox` followed by a successful 7 s download.
 - **Parallel downloads are safe, and nearly pointless:** three fast downloads at once (24
   connections) returned no 403 and no refusals, and moved three 80.9 MB files in 7.5 s against
   8.5 s one after another — 1.13x, because the link is already saturated at eight ranges.
 - **Getting the fast engine:** upstream ([ytgrab-rs](https://github.com/fitzypopper/ytgrab-rs),
-  MIT) publishes only a Linux tarball, so this project rebuilds 0.2.1 for Windows and serves it
-  from its own `fast-engine` release. *Settings > Download* has a **Download** chip beside
-  *Engine*: it shows the percentage while it runs, checks the published sha256 before writing,
-  and proves the binary with `--version`. It lands in `%APPDATA%\ytgrab\bin` next to the managed
-  yt-dlp and is picked up on the next start. Dropping your own `ytgrab.exe` there still works.
+  MIT) 0.2.1 is the base, and this project serves builds of 0.2.2 for Windows (`x64`, built here)
+  and Linux (`x86_64`, built from the same patched source in WSL) from its own `fast-engine`
+  release. The two patches are the Firefox cookie lookup and jar trim described above. *Settings >
+  Download* has a **Download** chip beside *Engine*: it shows the percentage while it runs, checks
+  the published sha256 before writing, and proves the binary with `--version`. It lands in
+  `%APPDATA%\ytgrab\bin` next to the managed yt-dlp and is picked up on the next start, and the
+  managed `bin` folder is put first on the engine's `PATH`, so the ffmpeg the app installed is the
+  one audio extraction uses. Dropping your own `ytgrab.exe` there still works.
   A cancelled fast download keeps what it wrote in `.fast-<video id>/`, and the retry resumes it
   (the log says `resuming 56.0 MB left by the last attempt`); those folders age out after a week.
 - **Speed limit** switches downloads to a single connection: `--limit-rate` is per connection,
@@ -190,5 +209,6 @@ unless it carries an EV certificate.
 
 MIT — see [LICENSE](LICENSE). yt-dlp, ffmpeg and Deno are downloaded at runtime and keep
 their own licenses; nothing of theirs is compiled into this binary. The optional fast engine is
-[ytgrab-rs](https://github.com/fitzypopper/ytgrab-rs) (MIT), rebuilt from its v0.2.1 source and
+[ytgrab-rs](https://github.com/fitzypopper/ytgrab-rs) (MIT), rebuilt from its v0.2.1 source with
+the two cookie patches in [`engine/firefox-cookies.patch`](engine/firefox-cookies.patch) and
 downloaded on request; it is not linked into the app either.

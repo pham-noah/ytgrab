@@ -1930,7 +1930,7 @@ fn engine_hint(engine: Engine, grab_missing: bool) -> &'static str {
     match engine {
         Engine::Auto => "yt-dlp only where it is needed",
         Engine::YtDlp => "Always the command line: every feature, slower",
-        Engine::Fast => "Always the bundled downloader: fastest, no tags",
+        Engine::Fast => "Always the bundled one: fastest; audio at 192k, subs as files",
     }
 }
 
@@ -3090,8 +3090,9 @@ impl Downloader {
             download.push(setting_row("Quality", "Tallest video to fetch", quality));
         }
         download.push(setting_row("Engine", hint, engine));
-        // The fast engine is the app's own download now: upstream publishes no Windows build, so
-        // it comes from our release. The row exists only while it is missing.
+        // The fast engine is the app's own download: upstream's Linux tarball lacks the cookie
+        // fix, so both the Windows and the Linux binary come from our release. The row exists
+        // only while it is missing.
         if grab_missing && tools::fast_available() {
             let control = match self.grab_install {
                 // The percentage on an active chip is the whole message; the ⧗ glyph is not in
@@ -4506,7 +4507,7 @@ fn main() {
     // icon cached against `target\\debug\\ytgrab.exe`) outlives every rebuild.
     #[cfg(windows)]
     unsafe {
-        let id: Vec<u16> = "dev.aino.ytgrab\0".encode_utf16().collect();
+        let id: Vec<u16> = "dev.noahpham.ytgrab\0".encode_utf16().collect();
         windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
     }
 

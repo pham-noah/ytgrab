@@ -1,0 +1,159 @@
+--- a/src/browser_cookies.rs
++++ b/src/browser_cookies.rs
+@@ -269,25 +269,103 @@
+         .map(str::to_string)
+ }
+ 
++/// Where Firefox keeps its profiles.
++///
++/// `~/.mozilla/firefox` is the Unix answer. Windows keeps them under `%APPDATA%\Mozilla\Firefox`
++/// (`dirs::config_dir()` there), so looking in the home directory finds nothing at all — that is
++/// the whole reason `--cookies-from-browser firefox` failed on Windows while yt-dlp's own lookup
++/// worked.
++fn firefox_root() -> Option<PathBuf> {
++    #[cfg(windows)]
++    {
++        dirs::config_dir().map(|d| d.join("Mozilla").join("Firefox"))
++    }
++    #[cfg(not(windows))]
++    {
++        dirs::home_dir().map(|h| h.join(".mozilla").join("firefox"))
++    }
++}
++
++/// Record one `profiles.ini` section if it names the profile Firefox starts in.
++fn take_profile(
++    install: &mut Vec<PathBuf>,
++    named: &mut Vec<PathBuf>,
++    root: &Path,
++    section: &str,
++    path: Option<&str>,
++    default: bool,
++) {
++    let (Some(path), true) = (path, default) else {
++        return;
++    };
++    let full = root.join(path);
++    if section.starts_with("Install") {
++        install.push(full);
++    } else if section.starts_with("Profile") {
++        named.push(full);
++    }
++}
++
++/// Profile directories with the one Firefox starts in first: an `[Install*]` section's `Default=`
++/// wins, then a `[Profile*]` carrying `Default=1`. Anything else is a guess, so it comes last.
++fn firefox_profiles(root: &Path) -> Vec<PathBuf> {
++    let (mut install, mut named) = (Vec::new(), Vec::new());
++    let ini = std::fs::read_to_string(root.join("profiles.ini")).unwrap_or_default();
++    let mut section = String::new();
++    let mut path: Option<String> = None;
++    let mut default = false;
++    for line in ini.lines() {
++        let line = line.trim();
++        if line.starts_with('[') {
++            take_profile(&mut install, &mut named, root, &section, path.as_deref(), default);
++            section = line.trim_matches(['[', ']']).to_string();
++            path = None;
++            default = false;
++            continue;
++        }
++        if let Some(v) = line.strip_prefix("Path=") {
++            path = Some(v.trim().to_string());
++        } else if let Some(v) = line.strip_prefix("Default=") {
++            // `[Profile*]` writes `Default=1`; `[Install*]` writes the profile's path instead, so
++            // the same key is either a flag or the answer depending on the section.
++            let v = v.trim();
++            if v == "1" {
++                default = true;
++            } else if !v.is_empty() && v != "0" {
++                path = Some(v.to_string());
++                default = true;
++            }
++        }
++    }
++    take_profile(&mut install, &mut named, root, &section, path.as_deref(), default);
++
++    let mut out: Vec<PathBuf> = install.into_iter().chain(named).collect();
++    // Anything unnamed is still worth trying: Firefox keeps the profiles one level down in
++    // `Profiles/`, and a profile can be there without appearing in profiles.ini at all.
++    for dir in [root.to_path_buf(), root.join("Profiles")] {
++        if let Ok(entries) = std::fs::read_dir(&dir) {
++            for entry in entries.flatten() {
++                let path = entry.path();
++                if path.is_dir() {
++                    out.push(path);
++                }
++            }
++        }
++    }
++    out.dedup();
++    out
++}
++
+ /// Firefox stores cookies in `cookies.sqlite` **unencrypted**.
+ pub fn firefox_cookies() -> Result<Vec<BrowserCookie>> {
+-    let home = dirs::home_dir().ok_or_else(|| Error::other("no home directory"))?;
+-    let root = home.join(".mozilla/firefox");
++    let root = firefox_root().ok_or_else(|| Error::other("no home directory"))?;
+     if !root.exists() {
+         return Err(Error::other("no Firefox profile found"));
+     }
+ 
+-    let mut profiles: Vec<PathBuf> = Vec::new();
+-    for entry in std::fs::read_dir(&root)? {
+-        let entry = entry?;
+-        let path = entry.path();
+-        if path.join("cookies.sqlite").exists() {
+-            profiles.push(path);
+-        }
+-    }
+-    let profile = profiles
++    let profile = firefox_profiles(&root)
+         .into_iter()
+-        .next()
++        .find(|p| p.join("cookies.sqlite").exists())
+         .ok_or_else(|| Error::other("no Firefox profile with cookies.sqlite"))?;
+ 
+     let tmp = tempdir_path();
+@@ -323,11 +401,29 @@
+ }
+ 
+ /// Build a cookie jar from browser cookies.
++///
++/// Filtered to the sites the engine talks to. A Firefox profile carries a thousand cookies from
++/// everywhere else, and handing the whole jar to YouTube is not harmless: the player request came
++/// back `HTTP 413 Payload Too Large` until only these hosts were kept.
+ pub fn to_jar(cookies: &[BrowserCookie]) -> reqwest::cookie::Jar {
++    const HOSTS: [&str; 5] = [
++        "youtube.com",
++        "googlevideo.com",
++        "google.com",
++        "ytimg.com",
++        "googleapis.com",
++    ];
+     let jar = reqwest::cookie::Jar::default();
+     for c in cookies {
+         let host = c.domain.trim_start_matches('.');
+-        if host.is_empty() {
++        if host.is_empty() || !HOSTS.iter().any(|h| host.ends_with(h)) {
++            continue;
++        }
++        // YouTube sets around a hundred `ST-*` tracking cookies of 1-4 KB each. Sent together they
++        // are enough for the player request to come back `HTTP 413 Payload Too Large`; no cookie
++        // that carries a session is anywhere near this long, so the long ones are noise.
++        const MAX_VALUE: usize = 512;
++        if c.value.len() > MAX_VALUE {
+             continue;
+         }
+         let url = match reqwest::Url::parse(&format!("https://{host}{}", c.path)) {
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "ytgrab"
+-version = "0.2.1"
++version = "0.2.2"
+ edition = "2021"
+ description = "A fast YouTube downloader written in Rust. Speaks the InnerTube API directly: no browser, no HTML scraping, no JS engine."
+ license = "MIT"

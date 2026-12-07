@@ -182,24 +182,31 @@ pub fn plan(grab: &Path, url: &str, q: Quality, mp4_only: bool) -> Option<Plan> 
 }
 
 /// Move the finished file out of the private temp folder and give it its playlist number.
+///
+/// Anything else the run left beside it that is not engine junk — today the `.vtt` sidecars the
+/// engine writes instead of embedding subtitles — comes along under the same prefix, so this stays
+/// the only place that decides what lands in the download folder.
 pub fn place(temp: &Path, dir: &Path, name: Option<String>) -> std::io::Result<PathBuf> {
     let mut found = None;
+    let mut extra: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(temp)? {
         let path = entry?.path();
         // The engine leaves three kinds of junk next to its output: `.part` fragments, one
         // `.lock` per stream, and `.part.segN` slices of a segmented download. None of them is
         // the file; picking one (read_dir order is arbitrary) would move a 0-byte lock into the
         // download folder and call it done.
-        let is_junk = path
+        let name = path
             .file_name()
-            .map(|n| {
-                let n = n.to_string_lossy();
-                n.contains(".part") || n.ends_with(".lock")
-            })
-            .unwrap_or(false);
-        if path.is_file() && !is_junk {
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let is_junk = name.contains(".part") || name.ends_with(".lock");
+        if !path.is_file() || is_junk {
+            continue;
+        }
+        if found.is_none() && !is_sidecar(&name) {
             found = Some(path);
-            break;
+        } else {
+            extra.push(path);
         }
     }
     let src = found.ok_or_else(|| {
@@ -223,7 +230,25 @@ pub fn place(temp: &Path, dir: &Path, name: Option<String>) -> std::io::Result<P
     };
     let dst = dir.join(base);
     std::fs::rename(&src, &dst)?;
+    for path in extra {
+        let side = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        std::fs::rename(&path, dir.join(side))?;
+        // A failed sidecar move is not worth failing the video over: the media file is already in
+        // place and the temp folder is about to be dropped anyway.
+    }
     Ok(dst)
+}
+
+/// Files that belong *with* the download rather than being it.
+fn is_sidecar(name: &str) -> bool {
+    const SIDECARS: [&str; 9] = [
+        ".vtt", ".srt", ".ass", ".info.json", ".description", ".jpg", ".png", ".webp", ".jpeg",
+    ];
+    let lower = name.to_lowercase();
+    SIDECARS.iter().any(|s| lower.ends_with(s))
 }
 
 #[cfg(test)]
@@ -280,10 +305,16 @@ ID     EXT   RESOLUTION    FPS        SIZE         TBR  VCODEC         ACODEC
         // A cancelled segmented run leaves these two behind; neither is the download.
         std::fs::write(temp.join("Some Talk.f137.mp4.lock"), b"").unwrap();
         std::fs::write(temp.join("Some Talk.f137.mp4.part.seg0"), b"z").unwrap();
+        // The engine writes subtitles as sidecars rather than embedding them.
+        std::fs::write(temp.join("Some Talk.en.vtt"), b"WEBVTT").unwrap();
         let dir = root.clone();
         let placed = place(&temp, &dir, Some("007".into())).unwrap();
         assert_eq!(placed.file_name().unwrap(), "007 - Some Talk.mp4");
         assert!(placed.is_file());
+        assert!(
+            dir.join("Some Talk.en.vtt").is_file(),
+            "the sidecar comes along with the file it belongs to"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

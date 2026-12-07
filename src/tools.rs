@@ -223,7 +223,7 @@ pub fn detect() -> Found {
 }
 
 /// Look for the fast engine under both names it can carry, in our bin folder and on PATH.
-fn find_grab() -> Option<PathBuf> {
+pub(crate) fn find_grab() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "ytgrab.exe" } else { "ytgrab" };
     let managed = bin_dir().join(exe);
     if managed.is_file() {
@@ -599,16 +599,27 @@ pub fn install(tool: Tool, progress: &dyn Fn(f32)) -> Result<(), String> {
 /// carried no such asset, a `latest/download` URL would quietly 404 and the button would fail
 /// for no visible reason.
 const FAST_TAG: &str = "https://github.com/pham-noah/ytgrab/releases/download/fast-engine";
-const FAST_ASSET: &str = "ytgrab-fast-x64.exe";
 
-/// Upstream commit the re-hosted binary was built from (fitzypopper/ytgrab-rs, MIT). Shown in
-/// the log and the README so the provenance is checkable rather than assumed.
-pub const FAST_VERSION: &str = "0.2.1";
+/// The re-hosted asset for this platform. Both come from the same upstream tag: upstream publishes
+/// a Linux tarball we open and re-upload as-is, and the Windows build beside it is compiled from the
+/// same source with the two fixes that make Firefox cookies and mp3 work (see the engine note in
+/// `fast_engine`). Names differ because one is a PE and one is an ELF with no extension.
+fn fast_asset() -> &'static str {
+    if cfg!(windows) {
+        "ytgrab-fast-x64.exe"
+    } else {
+        "ytgrab-fast-x86_64"
+    }
+}
+
+/// Upstream commit the re-hosted binary was built from (fitzypopper/ytgrab-rs, MIT), plus our two
+/// patches. Shown in the log and the README so the provenance is checkable rather than assumed.
+pub const FAST_VERSION: &str = "0.2.2";
 
 /// True where a binary is actually published: upstream has no Windows or macOS build, and this
 /// machine can only cross-check what it built itself.
 pub fn fast_available() -> bool {
-    cfg!(all(windows, target_arch = "x86_64"))
+    cfg!(all(windows, target_arch = "x86_64")) || cfg!(all(target_os = "linux", target_arch = "x86_64"))
 }
 
 /// The `ytgrab.exe` name the engine has to carry to be found — the same file `find_grab` looks
@@ -626,11 +637,11 @@ fn fast_src() -> Result<Src, String> {
         return Err(format!("No prebuilt fast engine for {OS}/{ARCH}"));
     }
     Ok(Src {
-        url: format!("{FAST_TAG}/{FAST_ASSET}"),
+        url: format!("{FAST_TAG}/{}", fast_asset()),
         pack: Pack::Raw,
         sums: Sums::Lines {
             url: format!("{FAST_TAG}/SHA256SUMS"),
-            file: FAST_ASSET.to_string(),
+            file: fast_asset().to_string(),
         },
     })
 }
@@ -750,20 +761,22 @@ f5389d3698ecde4ef06f4e6b1ce0294fe9ac1396228c8990b8d3416d6d177a7d  yt-dlp.exe
         if !fast_available() {
             return; // nothing is published for this platform
         }
-        let src = fast_src().expect("windows x64 has a fast engine");
-        assert_eq!(src.url, format!("{FAST_TAG}/{FAST_ASSET}"));
+        let src = fast_src().expect("this platform has a fast engine");
+        assert_eq!(src.url, format!("{FAST_TAG}/{}", fast_asset()));
         assert!(src.url.starts_with("https://"), "over plain http: {}", src.url);
         // A `latest` URL would break the day a release ships without the asset.
         assert!(!src.url.contains("/latest"), "a pinned tag, not latest: {}", src.url);
         match src.sums {
             Sums::Lines { url, file } => {
                 assert!(url.ends_with("/SHA256SUMS"), "{url}");
-                assert_eq!(file, FAST_ASSET);
+                assert_eq!(file, fast_asset());
             }
             _ => panic!("the fast engine must carry a checksum"),
         }
         // `find_grab` only looks for this name, in the bin folder install writes to.
         assert_eq!(fast_exe(), "ytgrab.exe");
+        // The two published builds are not the same kind of file, so they cannot share a name.
+        assert_eq!(fast_asset(), "ytgrab-fast-x64.exe");
     }
 
     #[test]
