@@ -7138,7 +7138,7 @@ dependencies = [
 
 [[package]]
 name = "ytgrab"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-channel 2.5.0",
  "dirs 5.0.1",
