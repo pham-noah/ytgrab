@@ -90,6 +90,8 @@ libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libssl-dev`.
   *Engine*: it shows the percentage while it runs, checks the published sha256 before writing,
   and proves the binary with `--version`. It lands in `%APPDATA%\ytgrab\bin` next to the managed
   yt-dlp and is picked up on the next start. Dropping your own `ytgrab.exe` there still works.
+  A cancelled fast download keeps what it wrote in `.fast-<video id>/`, and the retry resumes it
+  (the log says `resuming 56.0 MB left by the last attempt`); those folders age out after a week.
 - **Speed limit** switches downloads to a single connection: `--limit-rate` is per connection,
   so parallel fragments would otherwise multiply the cap by four.
 - **Keys:** Enter starts a download (or starts the selection), Escape cancels a running session
