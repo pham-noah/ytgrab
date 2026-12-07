@@ -773,10 +773,17 @@ f5389d3698ecde4ef06f4e6b1ce0294fe9ac1396228c8990b8d3416d6d177a7d  yt-dlp.exe
             }
             _ => panic!("the fast engine must carry a checksum"),
         }
-        // `find_grab` only looks for this name, in the bin folder install writes to.
-        assert_eq!(fast_exe(), "ytgrab.exe");
+        // `find_grab` only looks for this name, in the bin folder install writes to — and the
+        // name differs by platform, so a hardcoded "ytgrab.exe" fails the Linux job.
+        let exe = if cfg!(windows) { "ytgrab.exe" } else { "ytgrab" };
+        assert_eq!(fast_exe(), exe);
         // The two published builds are not the same kind of file, so they cannot share a name.
-        assert_eq!(fast_asset(), "ytgrab-fast-x64.exe");
+        let asset = if cfg!(windows) {
+            "ytgrab-fast-x64.exe"
+        } else {
+            "ytgrab-fast-x86_64"
+        };
+        assert_eq!(fast_asset(), asset);
     }
 
     #[test]
