@@ -7,10 +7,13 @@ drives yt-dlp. First launch downloads yt-dlp, ffmpeg and Deno for you.
 
 ## Install
 
-Grab the installer from [Releases](https://github.com/pham-noah/ytgrab/releases/latest) —
-NSIS `.exe` on Windows, `.dmg` on macOS, `.deb`/AppImage on Linux. Nothing else to set up:
-the first launch fetches yt-dlp, ffmpeg and Deno into the app's own folder and keeps them
-updated. To build from source, see [Run](#run) and [Packaging](#packaging).
+Windows: take `ytgrab_<version>_x64-setup.exe` from
+[Releases](https://github.com/pham-noah/ytgrab/releases/latest). Nothing else to set up: the first
+launch fetches yt-dlp, ffmpeg and Deno into the app's own folder and keeps them updated.
+
+Only the Windows build has been run end to end. A macOS `.dmg` is attached to each release, but it
+is packaged by hand and has not been exercised here; the Linux packages come from the same build
+script and are equally untested. To build from source, see [Run](#run) and [Packaging](#packaging).
 
 ## Run
 
@@ -81,9 +84,12 @@ libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libssl-dev`.
 - **Parallel downloads are safe, and nearly pointless:** three fast downloads at once (24
   connections) returned no 403 and no refusals, and moved three 80.9 MB files in 7.5 s against
   8.5 s one after another — 1.13x, because the link is already saturated at eight ranges.
-- **Where the fast engine goes:** the project ships no Windows or macOS build, so the app never
-  downloads it. Drop `ytgrab.exe` into `%APPDATA%\ytgrab\bin` (the same folder the app keeps its
-  own yt-dlp) and it is picked up on the next start; *More options* shows when it is missing.
+- **Getting the fast engine:** upstream ([ytgrab-rs](https://github.com/fitzypopper/ytgrab-rs),
+  MIT) publishes only a Linux tarball, so this project rebuilds 0.2.1 for Windows and serves it
+  from its own `fast-engine` release. *Settings > Download* has a **Download** chip beside
+  *Engine*: it shows the percentage while it runs, checks the published sha256 before writing,
+  and proves the binary with `--version`. It lands in `%APPDATA%\ytgrab\bin` next to the managed
+  yt-dlp and is picked up on the next start. Dropping your own `ytgrab.exe` there still works.
 - **Speed limit** switches downloads to a single connection: `--limit-rate` is per connection,
   so parallel fragments would otherwise multiply the cap by four.
 - **Keys:** Enter starts a download (or starts the selection), Escape cancels a running session
@@ -117,9 +123,9 @@ libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libssl-dev`.
     cargo packager --release        # installers land in ./dist
 
 Builds the native format for the OS you run it on (NSIS `.exe`, `.app`/`.dmg`, `.deb`/AppImage).
-The GitHub workflow `.github/workflows/release.yml` does this for Windows, macOS (Apple
-Silicon and Intel) and Linux whenever you push a tag such as `v0.4.0`, and attaches the
-results to the release.
+`.github/workflows/release.yml` is meant to do all three on a tag, but on this account it stops on
+billing/quota, so releases are cut locally with `cargo packager` and the installers attached with
+`gh release upload`.
 
 ## Downloaded tools
 
@@ -181,4 +187,6 @@ unless it carries an EV certificate.
 ## License
 
 MIT — see [LICENSE](LICENSE). yt-dlp, ffmpeg and Deno are downloaded at runtime and keep
-their own licenses; nothing of theirs is compiled into this binary.
+their own licenses; nothing of theirs is compiled into this binary. The optional fast engine is
+[ytgrab-rs](https://github.com/fitzypopper/ytgrab-rs) (MIT), rebuilt from its v0.2.1 source and
+downloaded on request; it is not linked into the app either.
