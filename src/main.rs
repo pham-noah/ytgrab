@@ -13,7 +13,9 @@ mod settings;
 mod textinput;
 mod thumbs;
 mod tools;
+mod update;
 mod util;
+mod window_state;
 mod watch;
 
 use std::collections::HashMap;
@@ -26,8 +28,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     div, ease_out_quint, img, linear_color_stop, linear_gradient, list, prelude::*, px, relative,
     rgb, rgba, size, uniform_list, Animation, AnimationExt, AnyElement, App, Application, Bounds,
-    ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    KeyDownEvent, ListAlignment, ListState, ObjectFit, PathPromptOptions, SharedString, Stateful,
+    ClipboardItem, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding,
+    KeyDownEvent, ListAlignment, ListState, ObjectFit, PathPromptOptions, Point, SharedString, Stateful,
     TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
 };
 
@@ -189,7 +191,9 @@ gpui::actions!(
         ShowHistory,
         ShowWatching,
         ShowSettings,
-        FocusHistoryFilter
+        FocusFilter,
+        ToggleShortcuts,
+        OpenFolder
     ]
 );
 
@@ -279,6 +283,17 @@ struct Downloader {
     saver: settings::Saver,
     /// Newer yt-dlp version found by the launch-time check, shown on the update chip.
     outdated: Option<String>,
+    /// Newer ytgrab found by its own launch check, shown beside the yt-dlp chip.
+    newer: Option<String>,
+    /// Type-to-narrow on the Downloads queue, laid out like the History filter.
+    queue_filter: Entity<TextInput>,
+    queue_scroll: UniformListScrollHandle,
+    /// The keyboard sheet is open over the tab content.
+    shortcuts: bool,
+    /// The window's last bounds and when they were written, so a resize or a move lands on disk
+    /// about once a second instead of on every frame.
+    bounds_now: Option<(f32, f32, f32, f32)>,
+    bounds_saved_at: u64,
     /// Progress of the optional fast-engine download (0..1), while it is being fetched from our
     /// own release. `None` when nothing is in flight.
     grab_install: Option<f32>,
@@ -363,16 +378,25 @@ impl Downloader {
         let hist_filter = cx.new(|cx| TextInput::new(cx, "Title or folder"));
         cx.subscribe(&hist_filter, |this, _, ev: &InputEvent, cx| this.on_hist_filter(ev, cx))
             .detach();
+        let queue_filter = cx.new(|cx| TextInput::new(cx, "Title or playlist"));
+        cx.subscribe(&queue_filter, |this, _, ev: &InputEvent, cx| this.on_queue_filter(ev, cx))
+            .detach();
         let settings = Settings::load();
         set_palette(&settings);
         Self {
             input,
             watch_input,
             hist_filter,
+            queue_filter,
+            queue_scroll: UniformListScrollHandle::new(),
             hist_scroll: UniformListScrollHandle::new(),
             session_dir: settings.out_dir.clone(),
             saver: settings::Saver::new(),
             outdated: None,
+            newer: None,
+            shortcuts: false,
+            bounds_now: None,
+            bounds_saved_at: 0,
             grab_install: None,
             saved: HashMap::new(),
             settings,
@@ -441,6 +465,17 @@ impl Downloader {
             }
         });
         Self::pump(cx, rx, Self::on_tool_msg);
+        // And once a day, the app itself: a yt-dlp chip cannot tell you the interface has moved
+        // on, and a downloader that needs a fix is exactly when the user needs to hear about it.
+        if self.settings.check_updates {
+            let (tx, rx) = async_channel::unbounded();
+            std::thread::spawn(move || {
+                if let Some(v) = update::check(util::now_secs(), env!("CARGO_PKG_VERSION")) {
+                    let _ = tx.send_blocking(v);
+                }
+            });
+            Self::pump(cx, rx, Self::on_newer);
+        }
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(1500)).await;
             if this.update(cx, |this, cx| this.poll_clipboard(cx)).is_err() {
@@ -669,6 +704,178 @@ impl Downloader {
             self.hist_scroll = UniformListScrollHandle::new();
             cx.notify();
         }
+    }
+
+    /// The ✕ beside the queue filter.
+    fn clear_queue_filter(&mut self, cx: &mut Context<Self>) {
+        self.queue_filter.update(cx, |input, cx| {
+            input.set_text("", cx);
+            cx.notify();
+        });
+        self.queue_scroll = UniformListScrollHandle::new();
+        cx.notify();
+    }
+
+    fn on_queue_filter(&mut self, ev: &InputEvent, cx: &mut Context<Self>) {
+        if matches!(ev, InputEvent::Changed | InputEvent::Submit) {
+            self.queue_scroll = UniformListScrollHandle::new();
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+F puts the caret in whichever list is on screen. The tabs that have no list land on
+    /// Downloads, which has one.
+    fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = match self.tab {
+            Tab::History => self.hist_filter.read(cx).focus_handle.clone(),
+            _ => {
+                self.tab = Tab::Downloads;
+                self.queue_filter.read(cx).focus_handle.clone()
+            }
+        };
+        cx.notify();
+        window.focus(&handle);
+    }
+
+    fn toggle_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts = !self.shortcuts;
+        cx.notify();
+    }
+
+    /// The launch check found a later release.
+    fn on_newer(&mut self, v: String, cx: &mut Context<Self>) {
+        self.newer = Some(v);
+        cx.notify();
+    }
+
+    fn open_folder(&mut self, cx: &mut Context<Self>) {
+        util::reveal(&self.session_dir);
+        cx.notify();
+    }
+
+    /// Keep the last bounds on disk so the next launch reopens here: written when they change,
+    /// at most once a second, and not at all while the window sits still.
+    fn note_bounds(&mut self, window: &mut Window) {
+        let b = window.bounds();
+        let now = (
+            f32::from(b.origin.x),
+            f32::from(b.origin.y),
+            f32::from(b.size.width),
+            f32::from(b.size.height),
+        );
+        if self.bounds_now == Some(now) {
+            return;
+        }
+        let secs = util::now_secs();
+        if secs == self.bounds_saved_at {
+            // Wait for the next frame rather than losing the drag: `bounds_now` still holds the
+            // old values, so the difference is seen again.
+            return;
+        }
+        self.bounds_now = Some(now);
+        self.bounds_saved_at = secs;
+        window_state::WinState {
+            x: now.0,
+            y: now.1,
+            w: now.2,
+            h: now.3,
+        }
+        .save();
+    }
+
+    /// Links dropped on the window do what a paste does: fill the field and wait for Enter, or
+    /// start straight away when the user has asked for that.
+    fn on_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        let links = util::links_from_paths(paths.paths());
+        if links.is_empty() {
+            self.status = "That drop had no links in it.".into();
+            cx.notify();
+            return;
+        }
+        let text = links.join("\n");
+        self.set_input(&text, cx);
+        self.status = if links.len() == 1 {
+            "Link dropped — press Enter or ⬇ to download it.".to_string()
+        } else {
+            format!("{} links dropped — press Enter or ⬇ to queue them.", links.len())
+        };
+        if self.settings.auto_start && self.phase == Phase::Idle {
+            self.start(cx);
+        }
+        cx.notify();
+    }
+
+    /// The keyboard sheet: the keys the app actually binds, on screen instead of in folklore.
+    fn shortcuts_card(&self, cx: &mut Context<Self>) -> Div {
+        let keys: [(&str, &str); 9] = [
+            ("Ctrl 1", "Downloads"),
+            ("Ctrl 2", "History"),
+            ("Ctrl 3", "Watching"),
+            ("Ctrl 4", "Settings"),
+            ("Ctrl H", "flip between Downloads and History"),
+            ("Ctrl F", "narrow the list on screen"),
+            ("Ctrl O", "open the download folder"),
+            ("Ctrl /", "this sheet"),
+            ("Esc", "close this, or stop what is running"),
+        ];
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_5()
+            .rounded_xl()
+            .bg(rgb(pal().base))
+            .border_1()
+            .border_color(rgb(pal().surface0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .pb_2()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Keyboard"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        chip(("shortcuts-close", 0), "✕", false).on_click(
+                            cx.listener(|this, _, _, cx| this.toggle_shortcuts(cx)),
+                        ),
+                    ),
+            );
+        for (key, what) in keys {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .py_1()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(64.))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(pal().crust))
+                            .border_1()
+                            .border_color(rgb(pal().surface1))
+                            .text_xs()
+                            .text_color(rgb(pal().text))
+                            .child(key),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(pal().subtext))
+                            .child(what),
+                    ),
+            );
+        }
+        card
     }
 
     /// Enter in the Watching tab's own field adds the watch; nothing else on that field does.
@@ -1681,6 +1888,8 @@ impl Downloader {
         }
         // Leaving History disarms the clear chip, so coming back never finds it half-pressed.
         self.clear_armed = false;
+        // A tab click is a way out of the keyboard sheet too.
+        self.shortcuts = false;
         self.tab = tab;
         cx.notify();
     }
@@ -1718,6 +1927,12 @@ impl Downloader {
     /// focus and swallows key handlers on the root element.
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         if self.needs_setup() || ev.keystroke.key != "escape" {
+            return;
+        }
+        // The sheet is the newest thing on screen, so it closes first.
+        if self.shortcuts {
+            self.shortcuts = false;
+            cx.notify();
             return;
         }
         // The clipboard offer is the newest thing on screen, so it goes first: Escape should
@@ -2106,6 +2321,26 @@ fn thumb_size(d: Density) -> (f32, f32) {
         Density::Comfy => (96.0, 54.0),
         Density::Compact => (64.0, 36.0),
     }
+}
+
+/// The queue rows a filter keeps: only videos, and only those whose title or playlist answers to
+/// `query` (lowercased by the caller). Playlist bands step aside — a heading with nothing under
+/// it is a heading that lies.
+fn hit_rows(rows: &[QueueRow], items: &[engine::Item], query: &str) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, r)| match r {
+            QueueRow::Item(i) => items.get(*i).is_some_and(|it| {
+                it.title.to_lowercase().contains(query)
+                    || it
+                        .playlist
+                        .as_deref()
+                        .is_some_and(|p| p.to_lowercase().contains(query))
+            }),
+            QueueRow::Head { .. } => false,
+        })
+        .map(|(ix, _)| ix)
+        .collect()
 }
 
 /// Height of one queue row. `uniform_list` needs it identical for every row, so it is derived from
@@ -2546,6 +2781,13 @@ impl Downloader {
                                 .border_color(rgb(pal().surface0))
                                 .child(self.tab_strip(cx)),
                         )
+                        .children(self.newer.clone().map(|v| {
+                            // The chip is the whole feature: it says a newer build exists and
+                            // where to get it. Swapping the exe needs a signed chain, not a chip.
+                            chip(("app-update", 0), &format!("↑ ytgrab {v}"), true).on_click(
+                                cx.listener(move |_, _, _, _| util::open_url(&update::url(&v))),
+                            )
+                        }))
                         .when(self.phase == Phase::Idle, |d| {
                             let label = match &self.outdated {
                                 Some(v) => format!("Update yt-dlp → {v}"),
@@ -2554,7 +2796,12 @@ impl Downloader {
                             d.child(chip(("update", 0), &label, self.outdated.is_some()).on_click(
                                 cx.listener(|this, _, _, cx| this.run_update(cx)),
                             ))
-                        }),
+                        })
+                        .child(
+                            chip(("shortcuts", 0), "?", self.shortcuts).on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_shortcuts(cx)),
+                            ),
+                        ),
                 )
             })
     }
@@ -3745,12 +3992,100 @@ impl Downloader {
         }
         // Variable-height list: a playlist band is shorter than a row, which `uniform_list`
         // cannot express. Heights are still fixed per kind, so measurement stays stable.
-        let ent = cx.entity();
-        list(self.queue_state.clone(), move |ix, _window, app| {
-            ent.update(app, |this, cx| this.queue_row(ix, cx))
-        })
-        .size_full()
-        .into_any_element()
+        let query = self.queue_filter.read(cx).text().trim().to_lowercase();
+        // A filter narrows to rows: playlist bands would hang over nothing, so they step aside
+        // and the list becomes uniform. `queue_rows` still holds the index → item mapping.
+        let hits = hit_rows(&self.queue_rows, &self.items, &query);
+        let filtering = !query.is_empty();
+        let matched = hits.len();
+        let body: AnyElement = if !filtering {
+            let ent = cx.entity();
+            list(self.queue_state.clone(), move |ix, _window, app| {
+                ent.update(app, |this, cx| this.queue_row(ix, cx))
+            })
+            .size_full()
+            .into_any_element()
+        } else if hits.is_empty() {
+            return div()
+                .size_full()
+                .child(empty_state(
+                    "⌕",
+                    "Nothing in the queue matches",
+                    &["Clear the filter to see everything again."],
+                    self.settings.animations,
+                ))
+                .into_any_element();
+        } else {
+            let ent = cx.entity();
+            uniform_list("queue-filtered", hits.len(), move |range, _window, app| {
+                range
+                    .map(|i| ent.update(app, |this, cx| this.queue_row(hits[i], cx)))
+                    .collect::<Vec<_>>()
+            })
+            .size_full()
+            .into_any_element()
+        };
+        let count = if filtering {
+            format!("{} of {}", matched, self.items.len())
+        } else {
+            format!("{} queued", self.items.len())
+        };
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(pal().surface0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(30.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .rounded_lg()
+                            .bg(rgb(pal().crust))
+                            .border_1()
+                            .border_color(rgb(pal().surface1))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_sm()
+                                    .text_color(rgb(pal().overlay))
+                                    .child("⌕"),
+                            )
+                            .child(self.queue_filter.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(if filtering {
+                                rgb(pal().accent)
+                            } else {
+                                rgb(pal().overlay)
+                            })
+                            .child(count),
+                    )
+                    .when(filtering, |d| {
+                        d.child(chip(("q-clear", 0), "✕", false).on_click(
+                            cx.listener(|this, _, _, cx| this.clear_queue_filter(cx)),
+                        ))
+                    }),
+            )
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
     }
 
     fn history_row(&self, ix: usize, cx: &mut Context<Self>) -> Div {
@@ -4323,6 +4658,7 @@ impl Downloader {
 impl Render for Downloader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.step_animations(window);
+        self.note_bounds(window);
         self.window_active = window.is_window_active();
         // The title bar is the one strip that stays visible when the window is behind others,
         // so the running percentage lives there while a download is in flight and leaves again
@@ -4363,11 +4699,15 @@ impl Render for Downloader {
             .on_action(
                 cx.listener(|this, _: &ShowSettings, _window, cx| this.set_tab(Tab::Settings, cx)),
             )
-            .on_action(cx.listener(|this, _: &FocusHistoryFilter, window, cx| {
-                this.tab = Tab::History;
-                cx.notify();
-                let handle = this.hist_filter.read(cx).focus_handle.clone();
-                window.focus(&handle);
+            .on_action(cx.listener(|this, _: &FocusFilter, window, cx| this.focus_filter(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenFolder, _window, cx| this.open_folder(cx)))
+            .on_action(cx.listener(|this, _: &ToggleShortcuts, _window, cx| {
+                this.toggle_shortcuts(cx)
+            }))
+            // A link dragged out of a browser arrives as a file (a .url shortcut or a .txt list);
+            // `on_drop` reads whatever links are inside it.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.on_drop(paths, cx)
             }))
             .size_full()
             .flex()
@@ -4417,6 +4757,12 @@ impl Render for Downloader {
                 1.0,
                 anim::SLIDE_PX,
             ));
+        }
+
+        // The keyboard sheet takes the tab's place rather than floating over it: no z-order to
+        // fight, and Esc or the ✕ puts the tab straight back.
+        if self.shortcuts {
+            return root.child(self.shortcuts_card(cx));
         }
 
         if let Some(urls) = self.clip_offer.clone() {
@@ -4536,10 +4882,35 @@ fn main() {
             KeyBinding::new("ctrl-h", ToggleHistory, None),
             KeyBinding::new("ctrl-1", ShowDownloads, None),
             KeyBinding::new("ctrl-2", ShowHistory, None),
-            KeyBinding::new("ctrl-f", FocusHistoryFilter, None),
+            KeyBinding::new("ctrl-3", ShowWatching, None),
+            KeyBinding::new("ctrl-4", ShowSettings, None),
+            KeyBinding::new("ctrl-f", FocusFilter, None),
+            KeyBinding::new("ctrl-/", ToggleShortcuts, None),
+            KeyBinding::new("ctrl-o", OpenFolder, None),
         ]);
 
-        let bounds = Bounds::centered(None, size(px(980.), px(800.)), cx);
+        // Reopen where the window was left, unless that spot is on a display that is gone now.
+        let saved = window_state::WinState::load().filter(|s| {
+            cx.displays().iter().any(|d| {
+                let b = d.bounds();
+                s.touches((
+                    f32::from(b.origin.x),
+                    f32::from(b.origin.y),
+                    f32::from(b.size.width),
+                    f32::from(b.size.height),
+                ))
+            })
+        });
+        let bounds = match saved {
+            Some(s) => Bounds::new(
+                Point {
+                    x: px(s.x),
+                    y: px(s.y),
+                },
+                size(px(s.w), px(s.h)),
+            ),
+            None => Bounds::centered(None, size(px(980.), px(800.)), cx),
+        };
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -4779,6 +5150,53 @@ mod tests {
         assert!(row_height(Density::Compact) < row_height(Density::Comfy));
         assert!(row_height(Density::Compact) >= compact_thumb);
         assert!(row_height(Density::Comfy) >= comfy_thumb);
+    }
+
+    /// The filter keeps videos whose title or playlist answers, drops the bands, and keeps the
+    /// queue index so a surviving row still knows which item it is.
+    #[test]
+    fn the_queue_filter_keeps_matching_videos_and_drops_the_bands() {
+        fn video(title: &str, playlist: Option<&str>) -> engine::Item {
+            engine::Item {
+                id: title.into(),
+                title: title.into(),
+                duration: String::new(),
+                status: engine::Status::Queued,
+                progress: 0.0,
+                shown: 0.0,
+                speed: String::new(),
+                eta: String::new(),
+                selected: true,
+                thumb: None,
+                playlist: playlist.map(|p| p.to_string()),
+                pos: 0,
+                pad: 0,
+                note: String::new(),
+                dir: None,
+            }
+        }
+        let items = vec![
+            video("Lofi beats to study to", Some("Chill Mix")),
+            video("Rock anthem", None),
+            video("Jazz night", Some("Chill Mix")),
+        ];
+        let rows = vec![
+            QueueRow::Head {
+                title: "Chill Mix".into(),
+                count: 2,
+            },
+            QueueRow::Item(0),
+            QueueRow::Item(2),
+            QueueRow::Item(1),
+        ];
+        assert_eq!(hit_rows(&rows, &items, "lofi"), vec![1], "a title match");
+        assert_eq!(
+            hit_rows(&rows, &items, "chill"),
+            vec![1, 2],
+            "the playlist name finds both of its videos and no band survives"
+        );
+        assert_eq!(hit_rows(&rows, &items, "zzz"), Vec::<usize>::new());
+        assert_eq!(hit_rows(&rows, &items, "").len(), 3, "no filter, every video");
     }
 
     /// The Engine row's hint has to describe the choice, not the list's first entry: "Auto…"

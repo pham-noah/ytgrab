@@ -1,7 +1,7 @@
 //! Small pure helpers, kept free of GPUI so they can be unit-tested on their own.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,6 +37,54 @@ pub fn only_urls(text: &str) -> bool {
         any = true;
     }
     any
+}
+
+/// Links found inside a file's text. A `.url` shortcut, a `.desktop` entry and a macOS
+/// `.webloc` all hide the link behind a key or a tag, so the value after `URL=` is taken first
+/// and the leftovers are scanned as ordinary text.
+pub fn links_in_file_text(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let upper = line.to_ascii_uppercase();
+        let rest = match upper.find("URL=") {
+            Some(i) => &line[i + 4..],
+            None => line,
+        };
+        let cleaned = rest.replace(['<', '>', '"', '\''], " ");
+        for u in split_urls(&cleaned) {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    }
+    out
+}
+
+/// Links carried by dropped files: a `.txt` list of links, a browser's `.url`/`.webloc`
+/// shortcut, or a file whose own name is the link. Anything bigger than a text file is skipped
+/// rather than read into memory.
+pub fn links_from_paths(paths: &[PathBuf]) -> Vec<String> {
+    const MAX_BYTES: u64 = 1 << 20;
+    let mut out: Vec<String> = Vec::new();
+    for p in paths {
+        let small = std::fs::metadata(p).map(|m| m.len() <= MAX_BYTES).unwrap_or(false);
+        let mut found = if small {
+            std::fs::read_to_string(p)
+                .map(|t| links_in_file_text(&t))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if found.is_empty() {
+            found = split_urls(&p.to_string_lossy());
+        }
+        for u in found {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    }
+    out
 }
 
 /// Make a string safe to use as a single folder name on every OS.
@@ -281,6 +329,35 @@ pub fn open_file(path: &Path) {
     let _ = cmd.spawn();
 }
 
+/// Open a link in the user's browser. Same three programs `open_file` uses; Windows'
+/// `explorer.exe` hands a URL to the default browser.
+pub fn open_url(url: &str) {
+    if !looks_like_url(url) {
+        return;
+    }
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("explorer.exe");
+        cmd.raw_arg(format!("\"{url}\""));
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut cmd = Command::new("open");
+        cmd.arg(url);
+        cmd
+    };
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let mut cmd = {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(url);
+        cmd
+    };
+    hide_window(&mut cmd);
+    let _ = cmd.spawn();
+}
+
 /// Show `path` in the file manager without waiting for it. A file appears selected in its
 /// folder; a folder just opens. When the path is gone — the file was renamed or deleted —
 /// the nearest folder that still exists is opened instead of nothing happening.
@@ -353,6 +430,50 @@ mod tests {
         assert!(is_youtube("https://youtu.be/x"));
         assert!(!is_youtube("https://example.com/watch"));
         assert!(!is_youtube("youtube.com/watch"));
+    }
+
+    #[test]
+    fn a_browsers_dropped_shortcut_yields_its_link() {
+        // What Chrome and Edge leave behind when you drag a link into a window.
+        let url_file = "[InternetShortcut]\r\nURL=https://www.youtube.com/playlist?list=PL1\r\n";
+        assert_eq!(
+            links_in_file_text(url_file),
+            vec!["https://www.youtube.com/playlist?list=PL1"]
+        );
+        // A macOS .webloc.
+        let webloc = "<plist><dict><key>URL</key><string>https://youtu.be/abc</string></dict></plist>";
+        assert_eq!(links_in_file_text(webloc), vec!["https://youtu.be/abc"]);
+        // A .desktop entry.
+        let desktop = "[Desktop Entry]\nType=Link\nURL=https://youtu.be/xyz\nName=x\n";
+        assert_eq!(links_in_file_text(desktop), vec!["https://youtu.be/xyz"]);
+    }
+
+    #[test]
+    fn a_dropped_text_file_yields_every_link_once() {
+        let list = "https://youtu.be/a\nhttps://youtu.be/b\n\nhttps://youtu.be/a\nnot a link\n";
+        assert_eq!(
+            links_in_file_text(list),
+            vec!["https://youtu.be/a", "https://youtu.be/b"]
+        );
+        assert!(links_in_file_text("nothing here").is_empty());
+    }
+
+    #[test]
+    fn dropped_files_are_read_for_links_and_binaries_are_left_alone() {
+        let dir = std::env::temp_dir().join("ytgrab-drop-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let list = dir.join("links.txt");
+        std::fs::write(&list, "https://youtu.be/a\nhttps://youtu.be/b\n").unwrap();
+        assert_eq!(
+            links_from_paths(&[list.clone()]),
+            vec!["https://youtu.be/a", "https://youtu.be/b"]
+        );
+        let nothing = dir.join("notes.md");
+        std::fs::write(&nothing, "# notes\n").unwrap();
+        assert!(links_from_paths(&[nothing.clone()]).is_empty());
+        assert!(links_from_paths(&[dir.join("missing.txt")]).is_empty());
+        let _ = std::fs::remove_file(&list);
+        let _ = std::fs::remove_file(&nothing);
     }
 
     #[test]
