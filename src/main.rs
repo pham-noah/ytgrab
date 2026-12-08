@@ -756,7 +756,16 @@ impl Downloader {
     /// Keep the last bounds on disk so the next launch reopens here: written when they change,
     /// at most once a second, and not at all while the window sits still.
     fn note_bounds(&mut self, window: &mut Window) {
-        let b = window.bounds();
+        // `window_bounds()` is the rectangle the next launch hands straight back to
+        // `WindowOptions`. The drawable bounds are a different rectangle — the title bar is taller
+        // than the side borders — and saving those while restoring a `WindowBounds` walked the
+        // window 12 px down the screen on every launch.
+        let (b, max) = match window.window_bounds() {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) => (b, true),
+            // A fullscreen rectangle says nothing about where the user wants the window.
+            WindowBounds::Fullscreen(_) => return,
+        };
         let now = (
             f32::from(b.origin.x),
             f32::from(b.origin.y),
@@ -779,6 +788,7 @@ impl Downloader {
             y: now.1,
             w: now.2,
             h: now.3,
+            max,
         }
         .save();
     }
@@ -4729,6 +4739,14 @@ impl Render for Downloader {
             ));
         }
 
+        // The keyboard sheet takes the tab's place rather than floating over it: no z-order to
+        // fight, and Esc or the ✕ puts the tab straight back. It has to come before the per-tab
+        // branches — after them it never renders on anything but Downloads, and the root is a
+        // full-height column, so a card appended at the end lands below the fold.
+        if self.shortcuts {
+            return root.child(self.shortcuts_card(cx));
+        }
+
         if self.tab == Tab::History {
             return root.child(anim::fade(
                 self.history_view(cx),
@@ -4757,12 +4775,6 @@ impl Render for Downloader {
                 1.0,
                 anim::SLIDE_PX,
             ));
-        }
-
-        // The keyboard sheet takes the tab's place rather than floating over it: no z-order to
-        // fight, and Esc or the ✕ puts the tab straight back.
-        if self.shortcuts {
-            return root.child(self.shortcuts_card(cx));
         }
 
         if let Some(urls) = self.clip_offer.clone() {
@@ -4911,9 +4923,14 @@ fn main() {
             ),
             None => Bounds::centered(None, size(px(980.), px(800.)), cx),
         };
+        // Reopen maximised only when it was left that way; `bounds` is the size to restore to.
+        let window_bounds = match saved {
+            Some(s) if s.max => WindowBounds::Maximized(bounds),
+            _ => WindowBounds::Windowed(bounds),
+        };
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 titlebar: Some(TitlebarOptions {
                     title: Some("ytgrab".into()),
                     ..Default::default()

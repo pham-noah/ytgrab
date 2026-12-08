@@ -19,6 +19,8 @@ pub struct WinState {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// The window was maximised when it closed, so `x/y/w/h` are the size to come back to.
+    pub max: bool,
 }
 
 impl WinState {
@@ -50,6 +52,8 @@ impl WinState {
             y: num("y")?,
             w: num("w")?,
             h: num("h")?,
+            // Files written before the maximised flag existed are windowed.
+            max: v.get("max").and_then(|m| m.as_bool()).unwrap_or(false),
         };
         // A half-written or nonsense file must not produce a window nobody can reach.
         if !s.x.is_finite() || !s.y.is_finite() || !s.w.is_finite() || !s.h.is_finite() {
@@ -66,10 +70,11 @@ impl WinState {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        let max = if self.max { ",\"max\":true" } else { "" };
         std::fs::write(
             p,
             format!(
-                "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
+                "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}{max}}}",
                 self.x.round(),
                 self.y.round(),
                 self.w.round(),
@@ -102,9 +107,40 @@ mod tests {
             y: 60.0,
             w: 1440.0,
             h: 900.0,
+            max: false,
         };
         s.save_to(&p).unwrap();
         assert_eq!(WinState::load_from(&p), Some(s));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// A maximised window saves the size to come back to, not the maximised screen.
+    #[test]
+    fn a_maximised_window_remembers_that_it_was() {
+        let p = scratch("max.json");
+        let _ = std::fs::remove_file(&p);
+        let s = WinState {
+            x: 300.0,
+            y: 150.0,
+            w: 1180.0,
+            h: 820.0,
+            max: true,
+        };
+        s.save_to(&p).unwrap();
+        assert_eq!(WinState::load_from(&p), Some(s));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// The file the earlier writer left behind has no `max` key and must still load.
+    #[test]
+    fn a_file_from_before_the_flag_existed_still_loads() {
+        let p = scratch("old.json");
+        std::fs::write(&p, "{\"x\":255,\"y\":112,\"w\":1180,\"h\":820}").unwrap();
+        let s = WinState::load_from(&p).expect("old shape");
+        assert_eq!(
+            (s.x, s.y, s.w, s.h, s.max),
+            (255.0, 112.0, 1180.0, 820.0, false)
+        );
         let _ = std::fs::remove_file(&p);
     }
 
@@ -117,6 +153,7 @@ mod tests {
             y: 0.0,
             w: 200.0,
             h: 100.0,
+            max: false,
         }
         .save_to(&p)
         .unwrap();
@@ -144,6 +181,7 @@ mod tests {
             y: 100.0,
             w: 900.0,
             h: 700.0,
+            max: false,
         };
         assert!(on.touches((0.0, 0.0, 1920.0, 1080.0)), "on the primary");
         let left = WinState {
@@ -151,6 +189,7 @@ mod tests {
             y: 100.0,
             w: 900.0,
             h: 700.0,
+            max: false,
         };
         assert!(left.touches((-1920.0, 0.0, 1920.0, 1080.0)), "on a monitor to the left");
         let gone = WinState {
@@ -158,6 +197,7 @@ mod tests {
             y: 100.0,
             w: 900.0,
             h: 700.0,
+            max: false,
         };
         assert!(!gone.touches((0.0, 0.0, 1920.0, 1080.0)), "off to the right");
     }

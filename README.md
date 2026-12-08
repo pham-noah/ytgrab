@@ -113,8 +113,24 @@ libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libssl-dev`.
   (the log says `resuming 56.0 MB left by the last attempt`); those folders age out after a week.
 - **Speed limit** switches downloads to a single connection: `--limit-rate` is per connection,
   so parallel fragments would otherwise multiply the cap by four.
-- **Keys:** Enter starts a download (or starts the selection), Escape cancels a running session
-  or leaves the playlist review, Ctrl+H switches tabs, Ctrl+1/Ctrl+2 picks one.
+- **Keys:** Enter starts a download (or starts the selection); Escape closes the keyboard sheet
+  first, then cancels a running session or leaves the playlist review. Ctrl+1 to Ctrl+4 pick a
+  tab, Ctrl+H flips between Downloads and History, Ctrl+F puts the caret in the list on screen,
+  Ctrl+O opens the download folder, and Ctrl+/ — or the **?** in the header — swaps the tab for
+  a sheet listing exactly these keys.
+- **The Downloads queue filters like History:** the field above it keeps only rows whose title
+  or playlist matches, with a live count (`3 of 12`) and a ✕ to clear. Playlist bands step aside
+  while a filter is on, so no heading ever hangs over nothing.
+- **Drop a link on the window** and it fills the field. A browser hands over a `.url` or `.webloc`
+  shortcut and those are read for the link inside; a `.txt` of links is read line by line. Files
+  over 1 MiB are skipped rather than read into memory, and repeat links are dropped. Enter still
+  decides — unless *Start automatically* is on, in which case the drop starts the download.
+- **The window reopens where it was left.** Size and position go to `window.json` about once a
+  second while they change and not at all while the window sits still; the saved spot is clamped
+  to 760x600 and thrown away when it belongs to a monitor that is no longer attached.
+- **The app checks its own version** once a day, the same way it checks yt-dlp: a `↑ ytgrab X`
+  chip in the header opens that release's page. It does not swap the binary under itself — an
+  update chain without signatures would be a worse habit than a chip.
 - **Text field:** mouse selection, double/triple-click, drag-select, word jumps
   (Ctrl/Alt+arrows), Home/End, Ctrl+Backspace/Ctrl+Delete by word, Ctrl+Z/Ctrl+Y undo and redo
   (a burst of typing undoes as one step), clipboard, IME composition.
@@ -130,6 +146,8 @@ libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev libssl-dev`.
 | `src/logfile.rs` | rotating log at `<data dir>/ytgrab/ytgrab.log` |
 | `src/textinput.rs` | text input, adapted from GPUI's own `input.rs` example |
 | `src/settings.rs` | settings (`<config dir>/ytgrab/settings.json`) |
+| `src/window_state.rs` | window size and position across launches (`<data dir>/ytgrab/window.json`) |
+| `src/update.rs` | the once-a-day check of this project's own releases |
 | `src/history.rs` | download history (`<data dir>/ytgrab/history.jsonl`) |
 | `src/grab.rs` | the optional fast engine: format table, private temp folder, byte-watching progress |
 | `src/notify.rs` | desktop notifications |
@@ -197,6 +215,9 @@ unless it carries an EV certificate.
 
 - Settings: `<config dir>/ytgrab/settings.json`
 - Tools, download archive, history, log: `<data dir>/ytgrab/`
+- Window size and position: `<data dir>/ytgrab/window.json`
+- Update-check stamps: `<data dir>/ytgrab/ytdlp-checked` and `app-checked` (unix seconds, so a
+  check happens at most once a day per thing)
 - Thumbnail cache: `<cache dir>/ytgrab/thumbs`
 - Partly-downloaded files: `.ytgrab-tmp/` inside the download folder — fragments live in that
   hidden subfolder instead of beside the finished videos, which keeps yt-dlp's resume working
